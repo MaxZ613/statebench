@@ -1,0 +1,5 @@
+# LF everywhere: task files, shell scripts and fixtures end up inside Linux containers.
+* text=auto eol=lf
+*.png binary
+*.db binary
+*.sqlite binary

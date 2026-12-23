@@ -1,0 +1,20 @@
+[project]
+name = "statebench"
+version = "0.0.1"
+description = "A small gym for computer-use agents with graders proven against planted cheats."
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=9"]
+eval = ["anthropic==2.21.0"]  # model runs only ; the grader never imports it
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-ra --import-mode=importlib"
+markers = [
+    "docker: starts Docker containers (skipped when Docker is not reachable)",
+    "linux: needs a real Linux kernel (skipped elsewhere; run with `python tools/linux_tests.py`)",
+]
