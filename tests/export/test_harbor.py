@@ -25,7 +25,7 @@ from statebench.sandbox import images as images_mod
 
 # One dev seed per task, from the gate's documented dev ranges (seeds the release gate leak-checks).
 DEV_SEED = {"toy_sum": 1, "sqlite_etl": 0, "git_repair": 16, "git_repair_hard": 0, "sqlite_etl_hard": 1,
-            "git_bisect_hard": 8, "git_bisect_pair": 0}
+            "git_bisect_hard": 8, "git_bisect_pair": 0, "settings_move": 0}
 AGENT_TAG = "statebench-agent:0123456789abcdef"
 GRADER_TAG = "statebench-grader:fedcba9876543210"
 

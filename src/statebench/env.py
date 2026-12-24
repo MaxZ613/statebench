@@ -194,7 +194,7 @@ class Env:
             raise EnvError("the environment is closed")
         self._close_runner()
         self._ep = None
-        instance = self.task.generate(seed)
+        instance = self._adapt(self.task.generate(seed))
         prompt = self._prompt(instance)
         runner = self._make_runner(instance)  # starts the container, writes the files, runs setup
         cpu_base = 0.0
@@ -206,6 +206,10 @@ class Env:
         self._ep = _Episode(instance, prompt, runner, self._clock(),
                             image_ids=dict(getattr(runner, "image_ids", {}) or {}), cpu_base=cpu_base)
         return Observation("prompt", text=prompt)
+
+    def _adapt(self, instance: TaskInstance) -> TaskInstance:
+        """The instance everything uses: prompt, workspace and grader (a feedback arm may change a file)."""
+        return instance
 
     def _prompt(self, instance: TaskInstance) -> str:
         """The task text the agent gets (a feedback arm may add to it)."""

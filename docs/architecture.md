@@ -78,6 +78,12 @@ A task is a Python package under `src/statebench/tasks/<name>/` with two halves:
   unsafe or slow database is a `DbProblem(reason, detail)` (returned by `open_db`, raised by methods), never a crash
   or a grader timeout. Results can differ between SQLite versions for exotic files (an rtree database is `refused` on
   SQLite 3.44+): graders are judged in the grader image only.
+- **Agent-written JSON** is read only through `statebench.core.jsonsafe`: `read_object(snapshot_files_dir, rel, manifest)`
+  for a regular, fully copied manifest entry, or `parse_object(data)` for bytes. It returns one object as plain Python
+  values, or raises `JsonProblem(reason, detail)`; `detail` never quotes the file. UTF-8, one byte-order mark accepted;
+  at most 1 MiB and 16 levels (`max_bytes`, `max_depth`; depth is checked before the parser runs). A repeated key, NaN, an
+  infinity, a number past a float's range or over 100 characters, or a lone surrogate is a problem. Numbers keep the kind
+  they are written in (`5400.0` is a float, `true` a bool): what counts as equal is the task's rule.
 - **Child processes:** any program a grader runs on agent-made bytes (git, SQLite) runs through
   `statebench.core.childproc`: an argument list, an environment built from scratch, pipes only (`close_fds`), a new
   session (a kill reaches its whole group), POSIX address-space, CPU, file-size and core limits, a wall-clock deadline
@@ -238,6 +244,7 @@ chosen seeds it runs:
   sqlite_etl_hard: dev `--first 1 --seeds 6`, held-out `--first 900004 --seeds 8`.
   git_bisect_hard: dev `--first 8 --seeds 3`, held-out `--first 900004 --seeds 4`.
   git_bisect_pair: dev `--first 0 --seeds 3`, held-out `--first 900010 --seeds 4`.
+  settings_move is a trial version (`docs/research/settings-move-design.md`): basic cheats only, not gated, not a finished task.
 - Rules: every seed has at least one cheat and one near-miss; a `grader_error` fails a row unless it is that cheat's
   `expect`; a non-zero grader exit, or anything but one result line, fails the row.
 - Grading always goes through the grader subprocess, started as `python -I -c <harness> <src>` from a folder outside
@@ -337,15 +344,17 @@ Package `statebench.eval` (host only). Shared types in `eval/protocol.py`: `Agen
   after the SDK's retries is `AgentError("api_error")`. Observations reach the model as text (exit code, stdout,
   stderr, timed out), cut to 8,000 characters (head and tail, with a visible marker). Grades never reach it.
 
-### Feedback arms (the feedback and double-check experiments)
-Designs and reasons: `docs/research/feedback-experiment-design.md` and `double-check-experiment-design.md`. One task
-played in different ways, on the dev split only.
-- **Names** (`eval/feedback.py`), in two sets: `FEEDBACK_ARMS` `sqlite_etl_hard@verdict`, `@neutral`, `@forms`, and
-  `DOUBLE_CHECK_ARMS` `@received`, `@check`, `@wrong`. The arm name is the task name in the episode key, the
+### Feedback arms (the feedback, double-check and visible-mistakes experiments)
+Designs and reasons: `docs/research/feedback-experiment-design.md`, `double-check-experiment-design.md` and
+`visible-experiment-design.md`. One task played in different ways, on the dev split only.
+- **Names** (`eval/feedback.py`), in three sets: `FEEDBACK_ARMS` `sqlite_etl_hard@verdict`, `@neutral`, `@forms`,
+  `DOUBLE_CHECK_ARMS` `@received`, `@check`, `@wrong`, and `VISIBLE_ARMS` `@today`, `@recheck`, `@rejects`,
+  `@no_figure`. The arm name is the task name in the episode key, the
   trajectory's file name, the summary and resume. `feedback.split_name` is the only place that reads it; the registry,
   `Env` and the container get `sqlite_etl_hard`. An arm never appears in a prompt, a request or a container. A run
   holds arms of one set only or plain tasks only; arms are refused in a noise check.
-- **Second-chance arms, all but `forms`** (`eval/feedback_env.py`, `FeedbackEnv`, a subclass of `Env`): the first
+- **Second-chance arms: all of the first two sets but `forms`** (`eval/feedback_env.py`, `FeedbackEnv`, a subclass of
+  `Env` that plays every arm): the first
   submit is exported and graded by the normal path with the agent container kept
   (`grade_in_container(close_runner=False)`), while the episode's clock is paused; `agent_s` leaves that time out too.
   It costs one step. The agent gets the arm's fixed message (`feedback_env.MESSAGES`, one per arm) and goes on,
@@ -354,6 +363,15 @@ played in different ways, on the dev split only.
   new grading. An agent that stops without submitting counts as submitting (step action `{"tool": "stop"}`, end
   `stopped`).
 - **`forms`**: `FORMS_TEXT` is added to the prompt (also the recorded one), never to a file. One submit, as usual.
+- **The visible-mistakes arms** have one submit too, and no message. `today` is the plain task. `recheck` and `rejects`
+  add `RECHECK_TEXT` or `REJECTS_TEXT` to the prompt, the way `forms` does. `no_figure` keeps the prompt and takes the
+  last section, "Control figure" (`FIGURE_SECTION`, from its heading to the end), out of `docs/data-contract.md`.
+  `feedback.arm_files` does it, and raises `ArmError` (the episode is then an unscored `harness_error`) unless the file
+  ends with exactly that text and names the figure nowhere else.
+- **`Env._adapt(instance)`** is the hook for this: `reset` calls it on what `generate` returned, before the prompt, the
+  runner or the grader see it; the default changes nothing. So the workspace gets the changed file, and since the
+  grader hashes the protected files from the instance it is given, the changed file is the protected one. Params,
+  protected names and all other files stay as they were.
 - **Agent side:** `Env.agent_stopped()` returns `None` (the episode ends) or, in these arms, an observation of kind
   `message`; `act()` then gets it although the last `act()` returned `None`. The Claude agent sends it as a user
   message. A `submit` observation with a text is sent as that submit's tool result, the text alone. Requests of plain
@@ -370,17 +388,20 @@ played in different ways, on the dev split only.
   hashes are of the exported archive's bytes at each grade (`ExportInfo.sha256`, taken on the host in memory, never
   unpacked); null when that grade had no archive (`last_export` is null after a failed export, never the one before).
   Equal means nothing was touched; different only that something was. Host side only, like the grades.
-- **Order and config** (both sets): by seed, then attempt, the arms shuffled per (seed, attempt) from `ORDER_SEED`.
+- **Order and config** (every set): by seed, then attempt, the arms shuffled per (seed, attempt) from `ORDER_SEED`.
   `config.json` gets `feedback_arms`: `{version, texts_sha256, order_seed}`, part of the run's identity, so resume
   refuses changed texts. Each set has its own version and hash: `ARMS_VERSION` (`feedback-1`), `DOUBLE_CHECK_VERSION`
-  (`double-check-1`); any change to a text or to what an arm does bumps its set's version. Plain runs keep their order
+  (`double-check-1`), `VISIBLE_VERSION` (`visible-1`; its hash also covers `FIGURE_SECTION` and the file's name); any
+  change to a text or to what an arm does bumps its set's version. Plain runs keep their order
   and keys.
 - **Dry run:** prompts are measured on dev seed 0 (all prompts of the task have one length), so it generates none of the
   experiment's seeds.
 - **Readers:** the SFT export skips arms (`feedback_arm`); the advantage report groups each arm on its own; a
-  summary's overall row mixes the arms and says so. The analyses are `tools/feedback_analysis.py <run folder>` and
-  `tools/double_check_analysis.py <run folder>`; each refuses the other's runs and says when a folder is not the
-  designed run.
+  summary's overall row mixes the arms and says so. The analyses are `tools/feedback_analysis.py <run folder>`,
+  `tools/double_check_analysis.py <run folder>` and `tools/visible_analysis.py <run folder>`; each refuses the others'
+  runs and says when a folder is not the designed run. The last one also reads the trajectories (commands and outputs,
+  cut to 8,000 characters as the model saw them) and refuses a folder where a scored episode's is missing or not that
+  of its last line.
 
 ### Export (Stage 6)
 Trainer formats are exported by `python -m statebench.export <format>` (package `statebench.export`, host only;

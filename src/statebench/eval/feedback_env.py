@@ -1,15 +1,21 @@
-"""``FeedbackEnv``: ``Env`` for the arms of the feedback and double-check experiments (``eval.feedback``). Host only.
+"""``FeedbackEnv``: ``Env`` for the arms of the three experiments in ``eval.feedback``. Host only.
 
 The second-chance arms grade the first submit silently: the workspace is exported and graded by the same path as the
 final grade, but the agent's container stays. An agent that stops without submitting counts as submitting. All of them
 do the same work, off the episode's clock; the submit costs one step. The result is kept in ``trajectory()``
 (``feedback``), never in an observation: the agent only gets the arm's fixed message, or nothing when the episode ends.
 Only ``verdict`` ends on a right first submit.
-A grader failure (an exception, or a ``grader_error`` result) raises ``GraderFailed``: the episode is unscored.
+
+The other arms end at their first submit, on the plain task's path. ``no_figure`` changes one file of the instance
+before anything uses it, so the changed file is both what the workspace gets and what the grader protects.
+
+In every arm a grader failure (an exception, or a ``grader_error`` result) raises ``GraderFailed``: the episode is
+unscored.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from statebench.core.protected import GRADER_ERROR
@@ -52,6 +58,9 @@ class FeedbackEnv(Env):
         self._forget()
         self.silent_grade_s = 0.0
         return super().reset(seed)
+
+    def _adapt(self, instance: TaskInstance) -> TaskInstance:
+        return replace(instance, files=feedback.arm_files(self.arm, instance.files))
 
     def _prompt(self, instance: TaskInstance) -> str:
         return feedback.arm_prompt(self.arm, super()._prompt(instance))
@@ -114,12 +123,12 @@ class FeedbackEnv(Env):
         # a grade that failed left no entry, so a second entry is always the final grade's; an episode that ended
         # before a first submit has the final one only
         final = self._archives[-1] if len(self._archives) == (1 if self._first is None else 2) else None
-        ran = sum(map(_ran, steps[self._first["step"]:])) if self._message_sent else None
+        ran = sum(map(ran_command, steps[self._first["step"]:])) if self._message_sent else None
         return {"message_sent": self._message_sent, "commands_after": ran, "first_archive_sha256": first,
                 "final_archive_sha256": final}
 
 
-def _ran(step: dict[str, Any]) -> bool:
+def ran_command(step: dict[str, Any]) -> bool:
     """Whether a recorded step ran a command: not a submit or stop, nor a command the environment refused."""
     obs = step["observation"]
     refused = (obs["exit_code"] in (None, REJECTED_EXIT) and obs["stderr"].startswith("[env: ")

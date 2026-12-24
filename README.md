@@ -62,10 +62,12 @@ build them ahead: `python -m statebench.sandbox.images [--rebuild]`. To remove l
 | `sqlite_etl_hard` | the same with thousands of lines, rare quirks, and a contract that states goals, not algorithms | hard |
 | `git_bisect_hard` | find the commits that broke a calculator (250-400 commits, each test run costs about 10 s of CPU) and revert them by the project's rules | hard |
 | `git_bisect_pair` | the same calculator, where plain bisect lands on a deliberate change listed in `CHANGELOG.md`: find the older commit it exposed and revert only that one (same CPU budget) | hard |
+| `settings_move` | move 60 shops' hand-written settings files into one JSON file; a trial version, dropped as too easy (19/20) and not gated | trial |
 
 The hard tier aims at a 25-75% pass rate for the model measured. For Claude Haiku 5.5 only `sqlite_etl_hard` lands there
-(19/30); it passes the git tasks 93-100% of the time. All pilots, and an experiment on why, are in
-[docs/results.md](docs/results.md).
+(19/30); it passes the git tasks 93-100% of the time. All pilots and three experiments are in
+[docs/results.md](docs/results.md). The main findings, for this one task and model: told only "not correct", Haiku repairs almost every wrong answer; asked
+to double-check after submitting, it almost never looks; and having to print what it left out raises its pass rate from 62.5% to 87.5%.
 
 **`git_bisect_hard` and `git_bisect_pair` have a CPU budget:** 800 s of CPU per episode for every process in the agent's container (plus 100
 steps and 3000 s of command time), so testing every commit runs out and bisecting does not. CPU seconds change with

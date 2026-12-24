@@ -843,6 +843,8 @@ ARMS_NOTES = {
                             "and means nothing. The analysis is tools/feedback_analysis.py <run folder>.",
     feedback.DOUBLE_CHECK_ARMS: "These rows are the double-check experiment's arms, by final result; the last row mixes "
                                 "them and means nothing. The analysis is tools/double_check_analysis.py <run folder>.",
+    feedback.VISIBLE_ARMS: "These rows are the visible-mistakes experiment's arms; the last row mixes them and means "
+                           "nothing. The analysis is tools/visible_analysis.py <run folder>.",
 }
 
 

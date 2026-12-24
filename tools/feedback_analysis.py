@@ -61,7 +61,8 @@ def load(run_dir: str, arms: tuple[str, ...] = ARMS) -> tuple[dict[str, Any], li
         config = json.load(fh)
     want = {f"{BASE_TASK}{SEP}{a}" for a in arms}
     if set(config.get("tasks", [])) != want:
-        raise AnalysisError(f"this run does not hold exactly the three arms ({', '.join(sorted(want))})")
+        n = {3: "three", 4: "four"}[len(arms)]
+        raise AnalysisError(f"this run does not hold exactly the {n} arms ({', '.join(sorted(want))})")
     try:
         return config, read_episodes(run_dir)
     except ConfigError as exc:

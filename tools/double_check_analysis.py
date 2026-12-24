@@ -255,9 +255,9 @@ def decide(verdicts: list[str], est: dict[str, dict[str, Any]], show: Callable[[
 
 
 # -- all of it --------------------------------------------------------------------------------------------------------
-def off_design(config: dict[str, Any]) -> list[str]:
+def off_design(config: dict[str, Any], design: dict[str, Any] = DESIGN) -> list[str]:
     """How the run differs from the design."""
-    out = fa.off_design(config, DESIGN)
+    out = fa.off_design(config, design)
     if config.get("feedback_arms") != feedback.config_block(config["tasks"]):
         out.append("the arms' version, texts or order are not the ones in this checkout")
     versions = set((config.get("grader_versions") or {}).values())
@@ -344,19 +344,20 @@ def show_gap(r: dict[str, Any], name: str) -> str:
     return f"{_points(e['value'])} points [{_points(e['ci'][0])}, {_points(e['ci'][1])}{note}]"
 
 
-def show_gap_alone(r: dict[str, Any], name: str) -> str:
+def show_gap_alone(r: dict[str, Any], name: str, gaps: dict[str, tuple[str, str]] = GAPS,
+                   rates: dict[str, tuple[str, str]] = RATES) -> str:
     """``show_gap`` for a sentence that may be quoted alone: an interval with no width (every resample gave the same
     difference, as when both rates are 0% or 100%) proves nothing, so both rates follow it with their own intervals."""
     ci = r["estimates"][name]["ci"]
     if ci is None or ci[0] != ci[1]:
         return show_gap(r, name)
-    a, b = GAPS[name]
+    a, b = gaps[name]
     return (f"{show_gap(r, name)}. That interval has no width and overstates what is known; the rates are "
-            f"{show_rate(r, a)} and {show_rate(r, b)}")
+            f"{show_rate(r, a, rates)} and {show_rate(r, b, rates)}")
 
 
-def show_rate(r: dict[str, Any], name: str) -> str:
-    e, (top, bottom) = r["estimates"][name], RATES[name]
+def show_rate(r: dict[str, Any], name: str, rates: dict[str, tuple[str, str]] = RATES) -> str:
+    e, (top, bottom) = r["estimates"][name], rates[name]
     k, n = r["totals"][top], r["totals"][bottom]
     if not n:
         return "0 of 0, undefined (nothing to count)"
