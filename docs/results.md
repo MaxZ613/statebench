@@ -1,6 +1,6 @@
 # Results
 
-All runs: Claude Haiku 5.5, medium effort, up to 16,000 output tokens per call, development seeds only. No model has
+All runs on the tasks of this project: Claude Haiku 5.5, medium effort, up to 16,000 output tokens per call, development seeds only. No model has
 been run on the held-out seeds or variants. The tasks were redesigned after seeing this model's results, so the pass
 rates describe Haiku on these seeds, not the difficulty for models in general.
 
@@ -81,8 +81,34 @@ design and its tests were fixed before the run: [visible-experiment-design.md](r
 
 One task and one small model: no claim beyond that.
 
+## Forced-recheck experiment
+In the double-check experiment only 2 of 120 agents that were asked to look again ran a command, so the request may simply have been ignored. What if a
+check is required? The same task, 60 new seeds with 4 attempts for each message, 480 episodes. A wrong first submission gets one of two messages; a right one
+ends the episode. The design and its test were fixed before the run: [recheck-experiment-design.md](research/recheck-experiment-design.md).
+
+| Message after a wrong first submission | Ran any command after it | Wrong answers repaired | 95% interval |
+|---|---|---|---|
+| "... One more step is required before the task ends: run commands that check the final files from scratch against the task, then submit again." | 84/84 | 1/84 (1.2%) | 0 to 3.8% |
+| "... The final files are not correct. You can keep working and submit again." | 91/91 | 78/91 (85.7%) | 78.4 to 92.1% |
+
+- **Requiring a check repaired almost nothing; being told "not correct" repaired most.** The difference is 84.5 points (95% interval 77 to 91, exact
+  permutation test, p < 0.0001).
+- **The checks happened, but they were small:** 1.1 commands on average, against 6.2 after "not correct" (which include the repair itself). All 83
+  agents that were told to check and repaired nothing left their files unchanged.
+- **Not planned in advance, from sorting the 84 checks by a text pattern and reading a sample:** about 68 looked only at the finished files (does the database open, how many
+  rows). About 16 reused the agent's own loading code, which has the same bug and so gives the same result. None was found that read the logs again with new code. The one
+  repair came from an agent that printed the lines its own code had refused.
+
+What it doesn't show:
+- That a thorough check wouldn't help. Almost none happened, so this is about what the agent does when told to check.
+- What either message costs or breaks when the work is right, because a right first submission ended the episode.
+- Which part of the message matters: only one of the two says that a step is required.
+
+The message was reworded once, before the run. In a first pilot, 1 of 15 agents ran a command after a softer version; after the wording above, 11 of 11 did. Pilot episodes are not
+counted. One task and one small model: no claim beyond that.
+
 ## Why the data-loading task is hard
-Also from replays, after the fact. In 112 of the 128 wrong episodes above, the lost rows were exactly the log lines with one unusual time format,
+Also from replays, after the fact. In 112 of the 128 wrong episodes of the visible-mistakes experiment, the lost rows were exactly the log lines with one unusual time format,
 `[05/Mar/2024:14:22:01 +0100]`. It is not that the format is unknown: on the plain task, 42 of 45 failing agents had such a line on
 screen before loading, and 42 had code to read that time. At least 23 of them matched each line with a pattern whose first field allows no space, so
 the line was refused before that code ran, without an error. The many other quirks planted in the task cost almost nothing.
@@ -95,3 +121,18 @@ listed the lines that did not fit the usual pattern before writing anything, una
 cheats only and never went through the gate.
 
 What we take from it: we guessed twice what would be hard and were wrong both times, so measure the difficulty before building the rest.
+
+## A replication that never got started
+All of these experiments rest on one task. To see whether the double-check result holds elsewhere, we looked for tasks written by others, and wanted at least 15 that this
+model gets right only some of the time. The rules for leaving a task out were written down before any model played it.
+
+| Set | Tasks | Usable and fair in this sandbox | First attempts passed |
+|---|---|---|---|
+| OpenThoughts TBLite | 100 | 28 | 10 of 10 |
+| Terminal-Bench 2.1 | 89 | 25 | 9 of 10 |
+
+With almost no wrong answers there is nothing to repair, so we stopped there, and the comparison was never run. **This is not a failed replication: the effect was not tested on these tasks.** It also
+doesn't show that either benchmark is easy. We kept only tasks that run offline, in 4 GB of memory, with clear instructions and a solution that works in this sandbox, which may have removed the harder
+ones. Ten first attempts per set is a small sample, and the model may have seen these public tasks before.
+
+Our guess, not tested: in these tasks many mistakes show up as an error, and the agent fixes them. To study feedback, a task needs mistakes that the model can't see by itself, not just more difficulty.

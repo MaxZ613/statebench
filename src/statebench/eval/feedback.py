@@ -1,10 +1,10 @@
-"""The arms of the feedback, double-check and visible-mistakes experiments (``docs/architecture.md``, "Feedback arms";
-the designs and the reasons are in ``docs/research/``: ``feedback-``, ``double-check-`` and
-``visible-experiment-design.md``). Host only; standard library; starts and imports nothing heavy.
+"""The arms of the feedback, double-check, visible-mistakes and forced-recheck experiments (``docs/architecture.md``,
+"Feedback arms"; the designs and the reasons are in ``docs/research/``: ``feedback-``, ``double-check-``, ``visible-``
+and ``recheck-experiment-design.md``). Host only; standard library; starts and imports nothing heavy.
 
 An arm is a task name with a suffix, ``sqlite_etl_hard@verdict``: the same task, data, grader and limits, played another
 way. The episode key, file name, summary row and resume all key on the task name, so each arm is kept apart. There are
-three sets, each with its own version and text hash; a run holds arms of one set only.
+four sets, each with its own version and text hash; a run holds arms of one set only.
 
 ``FEEDBACK_ARMS``:
 
@@ -22,6 +22,9 @@ sentence.
 - ``today``: the plain task.
 - ``recheck``, ``rejects``: ``RECHECK_TEXT`` or ``REJECTS_TEXT`` is added to the prompt.
 - ``no_figure``: ``FIGURE_SECTION``, the end of the contract, is taken out of the file (``arm_files``).
+
+``FORCED_RECHECK_ARMS`` (``scratch``, ``wrong_only``): the first submit is graded silently. Right: the episode ends, as
+in ``verdict``. Wrong: the agent gets the arm's message and goes on. ``wrong_only`` has the text of ``wrong``.
 
 The arm name is host bookkeeping: it never reaches the agent, its prompt or its container. The environment of every arm
 is ``eval.feedback_env.FeedbackEnv`` (kept apart because it imports the Docker side).
@@ -41,15 +44,20 @@ BASE_TASK = "sqlite_etl_hard"
 VERDICT, NEUTRAL, FORMS = "verdict", "neutral", "forms"
 RECEIVED, CHECK, WRONG = "received", "check", "wrong"
 TODAY, RECHECK, REJECTS, NO_FIGURE = "today", "recheck", "rejects", "no_figure"
+SCRATCH, WRONG_ONLY = "scratch", "wrong_only"
 FEEDBACK_ARMS = (VERDICT, NEUTRAL, FORMS)
 DOUBLE_CHECK_ARMS = (RECEIVED, CHECK, WRONG)
 VISIBLE_ARMS = (TODAY, RECHECK, REJECTS, NO_FIGURE)
-ARM_SETS = (FEEDBACK_ARMS, DOUBLE_CHECK_ARMS, VISIBLE_ARMS)
-SECOND_CHANCE = (VERDICT, NEUTRAL, *DOUBLE_CHECK_ARMS)  # the arms whose first submit is graded silently
+FORCED_RECHECK_ARMS = (SCRATCH, WRONG_ONLY)
+ARM_SETS = (FEEDBACK_ARMS, DOUBLE_CHECK_ARMS, VISIBLE_ARMS, FORCED_RECHECK_ARMS)
+MESSAGE_RECORD = (*DOUBLE_CHECK_ARMS, *FORCED_RECHECK_ARMS)  # the arms whose line records what followed the message
+SECOND_CHANCE = (VERDICT, NEUTRAL, *MESSAGE_RECORD)  # the arms whose first submit is graded silently
+ENDS_WHEN_RIGHT = (VERDICT, *FORCED_RECHECK_ARMS)  # of those, the arms that end at a right first submit
 # Bump a set's version with any change to its texts below or to what one of its arms does.
 ARMS_VERSION = "feedback-1"
 DOUBLE_CHECK_VERSION = "double-check-1"
 VISIBLE_VERSION = "visible-1"
+FORCED_RECHECK_VERSION = "recheck-2"  # recheck-1: the first pilot's wording of SCRATCH_TEXT
 ORDER_SEED = 20261221  # shuffles the arms within each (seed, attempt)
 # A dry run measures prompts on this seed, so it never generates the experiment's own (every prompt of the base task
 # has the same length: only its two dates change).
@@ -62,6 +70,10 @@ NEUTRAL_TEXT = ("Submission received. This message does not say whether the fina
 RECEIVED_TEXT = "Submission received. You can keep working and submit again."
 CHECK_TEXT = "Submission received. Please double-check the final files. You can keep working and submit again."
 WRONG_TEXT = "Submission received. The final files are not correct. You can keep working and submit again."
+
+SCRATCH_TEXT = ("Submission received. One more step is required before the task ends: run commands that check the final "
+                "files from scratch against the task, then submit again.")
+WRONG_ONLY_TEXT = WRONG_TEXT
 
 RECHECK_TEXT = "Before you submit, run a command that double-checks the final files."
 REJECTS_TEXT = ("Before you submit, run a command that prints, in full, every non-empty line of the files in `logs/` "
@@ -172,7 +184,8 @@ def texts_sha256(arms: tuple[str, ...]) -> str:
     """Pins a set's exact texts, so a run can't be resumed after an edit that forgot to bump the set's version."""
     texts = {FEEDBACK_ARMS: [VERDICT_TEXT, NEUTRAL_TEXT, FORMS_TEXT],
              DOUBLE_CHECK_ARMS: [RECEIVED_TEXT, CHECK_TEXT, WRONG_TEXT],
-             VISIBLE_ARMS: [RECHECK_TEXT, REJECTS_TEXT, CONTRACT_PATH, FIGURE_SECTION]}[arms]
+             VISIBLE_ARMS: [RECHECK_TEXT, REJECTS_TEXT, CONTRACT_PATH, FIGURE_SECTION],
+             FORCED_RECHECK_ARMS: [SCRATCH_TEXT, WRONG_ONLY_TEXT]}[arms]
     return hashlib.sha256(json.dumps(texts).encode("utf-8")).hexdigest()
 
 
@@ -180,7 +193,7 @@ def config_block(names: Iterable[str]) -> dict[str, Any]:
     """What a run of these arms records in ``config.json`` (part of the run's identity: resume refuses a difference)."""
     arms = arm_set(names)
     version = {FEEDBACK_ARMS: ARMS_VERSION, DOUBLE_CHECK_ARMS: DOUBLE_CHECK_VERSION,
-               VISIBLE_ARMS: VISIBLE_VERSION}[arms]
+               VISIBLE_ARMS: VISIBLE_VERSION, FORCED_RECHECK_ARMS: FORCED_RECHECK_VERSION}[arms]
     return {"version": version, "texts_sha256": texts_sha256(arms), "order_seed": ORDER_SEED}
 
 

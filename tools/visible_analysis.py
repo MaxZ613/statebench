@@ -71,18 +71,23 @@ def read_commands(steps: list[dict[str, Any]]) -> tuple[bool, bool, int]:
     return ran_it, final_look, len(ran)
 
 
+def read_steps(run_dir: str, line: dict[str, Any]) -> list[dict[str, Any]]:
+    """The steps in one scored episode's trajectory file."""
+    path = os.path.join(run_dir, "trajectories", f"{line['task']}-{line['seed']}-{line['attempt']}.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            trajectory = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise fa.AnalysisError(f"can't read {path}: {type(exc).__name__}") from None
+    if trajectory["episode"] != line:
+        raise fa.AnalysisError(f"{path} is not the trajectory of that episode's last line")
+    return trajectory["env"]["steps"]
+
+
 def reader(run_dir: str) -> Callable[[dict[str, Any]], Episode]:
     """Reads one scored episode: its line and its trajectory file."""
     def read(line: dict[str, Any]) -> Episode:
-        path = os.path.join(run_dir, "trajectories", f"{line['task']}-{line['seed']}-{line['attempt']}.json")
-        try:
-            with open(path, encoding="utf-8") as fh:
-                trajectory = json.load(fh)
-        except (OSError, ValueError) as exc:
-            raise fa.AnalysisError(f"can't read {path}: {type(exc).__name__}") from None
-        if trajectory["episode"] != line:
-            raise fa.AnalysisError(f"{path} is not the trajectory of that episode's last line")
-        return Episode(line["reward"] == 1.0, *read_commands(trajectory["env"]["steps"]), line["cost_usd"])
+        return Episode(line["reward"] == 1.0, *read_commands(read_steps(run_dir, line)), line["cost_usd"])
 
     return read
 

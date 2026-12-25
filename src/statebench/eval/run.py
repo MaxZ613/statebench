@@ -19,7 +19,9 @@
   refuses a changed config (only ``workers`` and ``budget_usd`` may change). Ctrl-C stops new episodes, closes every
   ``Env``, drops the episodes it cut short and leaves ``episodes.jsonl`` valid, then re-raises.
 - **Budget:** ``budget_usd`` caps the whole run. On resume, every dollar already recorded (all lines, also superseded
-  ``budget_stop`` ones, plus what dropped episodes spent, kept in ``budget.json``) counts against it.
+  ``budget_stop`` ones, and calls of episodes that were dropped or killed) counts against it: ``spend.jsonl``
+  (``cost.SpendLog``) holds every call's worst case before it is made and its cost after. A folder from before that
+  file starts it with what its lines and its ``budget.json`` hold.
 - **Model runs** are checked before anything starts: the Claude agent module must load and the SDK be installed
   (``ConfigError`` otherwise). Any exception from an agent other than ``AgentError`` / ``BudgetStop`` is a harness
   error.
@@ -43,13 +45,14 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from fractions import Fraction
+from typing import Any, Protocol
 
 from statebench.core import registry
 from statebench.core.seeds import SPLITS, split_for_seed
 from statebench.eval import agents as agents_mod
 from statebench.eval import feedback, stats
-from statebench.eval.cost import BudgetLedger, Prices
+from statebench.eval.cost import BudgetLedger, Prices, SpendLog, SpendLogError
 from statebench.eval.protocol import AgentError, BudgetStop, Usage
 
 HELDOUT = "heldout"
@@ -58,6 +61,9 @@ LIMIT_ENDS = ("max_steps", "wall_clock", "cpu_budget", "container_dead")
 # Never part of a run's identity or config.json: where things go and how this invocation runs.
 _NOT_IDENTITY = ("workers", "budget_usd", "out_dir", "resume", "dry_run", "labels", "retry_unscored")
 DEFAULT_MAX_TOKENS = 16_000  # the Claude agent's default max_tokens
+# The agent does not stream, and the SDK refuses such a call when it could take over 10 minutes, counting 128,000
+# output tokens an hour.
+NONSTREAMING_MAX_TOKENS = 600 * 128_000 // 3600
 BREAKER_LIMIT = 3  # consecutive harness_error / agent_error:api_error episodes before no new episode starts
 BREAKER_CATEGORIES = ("harness_error", "agent_error:api_error")
 LOCK_NAME = "run.lock"
@@ -92,6 +98,7 @@ class EvalConfig:
     tasks_dir: str | None = None
     max_tokens: int = DEFAULT_MAX_TOKENS  # model agents only (recorded in config.json and every line)
     retry_unscored: bool = False  # on resume, also re-run harness_error and agent_error episodes
+    seed_numbers: tuple[int, ...] | None = None  # exactly these seeds instead of ``first`` and the ones after it
 
     @property
     def arms(self) -> bool:
@@ -99,6 +106,8 @@ class EvalConfig:
         return any(feedback.is_arm(t) for t in self.tasks)
 
     def seed_list(self) -> list[int]:
+        if self.seed_numbers is not None:
+            return list(self.seed_numbers)
         first = SPLIT_FIRST[self.split] if self.first is None else self.first
         return list(range(first, first + self.seeds))
 
@@ -107,6 +116,8 @@ class EvalConfig:
         d = asdict(self)
         for k in _NOT_IDENTITY + ("run_id",):
             d.pop(k, None)
+        if d.pop("seed_numbers") is not None:  # only a run that has them names them: other configs keep their keys
+            d["seed_numbers"] = list(self.seed_numbers)
         d["tasks"] = list(self.tasks)
         d["first"] = self.seed_list()[0] if self.seeds > 0 else self.first
         spec = agents_mod.parse_spec(self.agent)
@@ -150,12 +161,21 @@ def check_config(cfg: EvalConfig, prices: Prices | None = None) -> None:
     for name, v in (("seeds", cfg.seeds), ("attempts", cfg.attempts), ("workers", cfg.workers)):
         if isinstance(v, bool) or not isinstance(v, int) or v < 1:
             raise ConfigError(f"{name} must be a positive integer, got {v!r}")
+    if agents_mod.model_of(cfg.agent) is not None and cfg.max_tokens > NONSTREAMING_MAX_TOKENS:
+        raise ConfigError(f"at most {NONSTREAMING_MAX_TOKENS} output tokens per call: the SDK does not send a longer "
+                          f"call without streaming, got {cfg.max_tokens}")
     if cfg.kind not in ("run", "noise"):
         raise ConfigError(f"unknown kind {cfg.kind!r}")
     if cfg.kind == "noise" and cfg.attempts < 2:
         raise ConfigError("a noise check needs at least 2 repeats")
+    if cfg.seed_numbers is not None:
+        if any(isinstance(s, bool) or not isinstance(s, int) for s in cfg.seed_numbers) \
+                or len(set(cfg.seed_numbers)) != len(cfg.seed_numbers) or len(cfg.seed_numbers) != cfg.seeds:
+            raise ConfigError(f"the seed list must hold {cfg.seeds} different whole numbers (as many as seeds says)")
+        if cfg.first is not None:
+            raise ConfigError("give a first seed or a seed list, not both")
     seeds = cfg.seed_list()
-    for s in (seeds[0], seeds[-1]):
+    for s in (seeds[0], seeds[-1]) if cfg.seed_numbers is None else seeds:
         try:
             split = split_for_seed(s)
         except ValueError as exc:
@@ -298,7 +318,7 @@ def run_episode(ctx: _Ctx, task: str, seed: int, attempt: int, worker: int) -> t
     budget_stop = False
     variant = None
     arm = feedback.split_name(task)[1]
-    first_cost: float | None = None  # double-check arms: the agent's cost when it made its first submit
+    first_cost: float | None = None  # arms with a message record: the agent's cost when it made its first submit
     submitted = False
     if ctx.ledger is not None and ctx.ledger.stopped:
         raise _NotStarted  # the budget ran out after this episode was taken from the queue
@@ -341,7 +361,7 @@ def run_episode(ctx: _Ctx, task: str, seed: int, attempt: int, worker: int) -> t
             except AgentError as exc:
                 agent_err = exc
                 break
-            if arm in feedback.DOUBLE_CHECK_ARMS and not submitted and action in (None, {"tool": "submit"}):
+            if arm in feedback.MESSAGE_RECORD and not submitted and action in (None, {"tool": "submit"}):
                 submitted, first_cost = True, _spent(ctx, agent, agent.usage())
             if action is None:
                 message = env.agent_stopped()
@@ -415,10 +435,12 @@ def run_episode(ctx: _Ctx, task: str, seed: int, attempt: int, worker: int) -> t
         line["arm"] = arm
         if arm in feedback.SECOND_CHANCE:
             line["first"] = _first_submit(traj_env)
-        if arm in feedback.DOUBLE_CHECK_ARMS:
+        if arm in feedback.MESSAGE_RECORD:
             line["double_check"] = None if traj_env is None else {
                 **traj_env["feedback"]["double_check"],
                 "first_cost_usd": round(first_cost, 6) if first_cost is not None else None}
+    if hasattr(env, "line_fields"):  # a task source's own columns
+        line.update(env.line_fields(scored))
     trajectory: dict[str, Any] = {"episode": line, "env": _redact_env(traj_env, heldout, result),
                                   "agent": _safe_transcript(agent)}
     if harness_exc is not None and not heldout:
@@ -543,6 +565,21 @@ class RunResult:
     stopped: str | None = None  # why episodes were left unstarted (budget stop, circuit breaker)
 
 
+class TaskSource(Protocol):
+    """Tasks that are not in the registry. A plain run has none. The run's ``env_factory``
+    must then be given too."""
+
+    client: Any  # the model client to use, or None for the real one
+
+    def grader_versions(self) -> dict[str, str]: ...
+
+    def identity(self) -> dict[str, Any]:
+        """Added to config.json; like the rest of it, it must be the same on resume."""
+
+    def prompt_size(self, task: str) -> tuple[int, int]:
+        """(prompt characters, max_steps)."""
+
+
 def _default_env_factory(cfg: EvalConfig, run_id: str) -> Callable[..., Any]:
     from statebench.env import Env  # noqa: PLC0415 - Docker only when a real run starts
     from statebench.sandbox.images import ensure_images  # noqa: PLC0415
@@ -621,18 +658,31 @@ def _prepare_dir(cfg: EvalConfig, identity: dict[str, Any]) -> tuple[str, str, l
     return run_dir, run_id, [], lock
 
 
-def _prior_spend(run_dir: str) -> float:
-    """Every dollar a run folder has recorded: all lines (also superseded ones) plus dropped spend (budget.json)."""
-    return sum((ln.get("cost_usd") or 0.0) for ln in read_episodes(run_dir)) + _read_unrecorded(run_dir)
+def _spend_log(run_dir: str) -> str:
+    return os.path.join(run_dir, "spend.jsonl")
 
 
-def first_call_worst_usd(cfg: EvalConfig, prices: Prices, episode: tuple[str, int, int]) -> float:
+def _prior_spend(run_dir: str) -> Fraction:
+    """Every dollar a run folder has recorded. The spend log holds them all; a folder from before it has its lines
+    (also superseded ones) and what dropped episodes spent (budget.json)."""
+    try:
+        spent = SpendLog.spent(_spend_log(run_dir))
+    except SpendLogError as exc:
+        raise ConfigError(f"can't resume {run_dir}: {exc}") from None
+    if spent is not None:
+        return spent
+    return sum((Fraction(str(ln.get("cost_usd") or 0)) for ln in read_episodes(run_dir)),
+               Fraction(str(_read_unrecorded(run_dir))))
+
+
+def first_call_worst_usd(cfg: EvalConfig, prices: Prices, episode: tuple[str, int, int],
+                         source: TaskSource | None = None) -> float:
     """The worst case of an episode's first model call, the way the Claude agent reserves it: (system + tools +
     prompt + limits line characters) / 2 input tokens, plus ``max_tokens`` of output."""
     from statebench.eval import cost  # noqa: PLC0415
 
     task, seed, _attempt = episode
-    prompt_chars, _max_steps = _prompt_size(cfg, task, seed)
+    prompt_chars, _max_steps = source.prompt_size(task) if source is not None else _prompt_size(cfg, task, seed)
     system_tools, _note = cost.system_tools_chars()
     tokens = (system_tools + prompt_chars + cost.LIMITS_LINE_CHARS) // 2
     return float(prices.get(agents_mod.model_of(cfg.agent)).worst_case(tokens, cfg.max_tokens))
@@ -654,22 +704,27 @@ def plan_episodes(cfg: EvalConfig) -> list[tuple[str, int, int]]:
 
 def run_eval(cfg: EvalConfig, *, env_factory: Callable[..., Any] | None = None, prices: Prices | None = None,
              progress: Callable[[str], None] | None = None,
-             clock_base: Callable[[], float] = time.monotonic) -> RunResult:
-    """Run (or resume) an eval; see the module docstring. ``env_factory(task, clock)`` replaces Docker in tests."""
+             clock_base: Callable[[], float] = time.monotonic, source: TaskSource | None = None) -> RunResult:
+    """Run (or resume) an eval; see the module docstring. ``env_factory(task, clock)`` replaces Docker in tests.
+    ``source``: tasks from outside the registry."""
     prices = prices or Prices.load()
     check_config(cfg, prices)
     if cfg.dry_run:
         raise ConfigError("use dry_run_report() for a dry run")
     model = agents_mod.model_of(cfg.agent)
-    client = model_preflight() if model is not None else None  # before any folder or container exists
-    grader_versions = _grader_versions(cfg.tasks, cfg.tasks_dir)
+    client = source.client if source is not None else None
+    if client is None and model is not None:
+        client = model_preflight()  # before any folder or container exists
+    grader_versions = source.grader_versions() if source is not None else _grader_versions(cfg.tasks, cfg.tasks_dir)
     identity = cfg.identity()
+    if source is not None:
+        identity.update(source.identity())
     identity["grader_versions"] = grader_versions
     if model is not None:  # N1: a budget that can't cover one call refuses before anything starts
-        prior = _prior_spend(os.path.abspath(cfg.resume)) if cfg.resume else 0.0
+        prior = float(_prior_spend(os.path.abspath(cfg.resume))) if cfg.resume else 0.0
         todo0 = _todo(cfg, read_episodes(os.path.abspath(cfg.resume)) if cfg.resume else [])
         if todo0:
-            worst = first_call_worst_usd(cfg, prices, todo0[0])
+            worst = first_call_worst_usd(cfg, prices, todo0[0], source)
             if prior + worst > cfg.budget_usd:
                 raise ConfigError(f"the budget's remaining ${max(0.0, cfg.budget_usd - prior):.4f} (spent "
                                   f"${prior:.4f} of ${cfg.budget_usd:.2f}) can't cover one call (up to "
@@ -709,16 +764,15 @@ def _run(cfg: EvalConfig, prices: Prices, env_factory: Callable[..., Any] | None
     skipped = len(plan_episodes(cfg)) - len(todo)
     ledger = None
     if cfg.budget_usd is not None:
-        # The cap is the whole run's: every dollar recorded so far (also superseded budget_stop lines and episodes
-        # Ctrl-C dropped, kept in budget.json) counts against it.
-        prior = sum((ln.get("cost_usd") or 0.0) for ln in earlier) + _read_unrecorded(run_dir)
-        ledger = BudgetLedger(cfg.budget_usd, prices, prior_spent_usd=prior)
+        # The cap is the whole run's: every dollar recorded so far (also superseded budget_stop lines and calls of
+        # episodes that were dropped or killed) counts against it.
+        ledger = BudgetLedger(cfg.budget_usd, prices, log=SpendLog(_spend_log(run_dir), _prior_spend(run_dir)))
     ctx = _Ctx(cfg, run_id, prices, ledger, env_factory or _default_env_factory(cfg, run_id), grader_versions,
                threading.Event(), {}, threading.Lock(), clock_base, client)
     writer = _Writer(run_dir)
     queue_lock = threading.Lock()
     pending = list(todo)
-    counts: dict[str, Any] = {"ran": 0, "written_usd": 0.0, "failing_in_a_row": 0}
+    counts: dict[str, Any] = {"ran": 0, "failing_in_a_row": 0}
     breaker: list[str] = []  # why no new episode starts (the circuit breaker)
     errors: list[BaseException] = []
 
@@ -746,7 +800,6 @@ def _run(cfg: EvalConfig, prices: Prices, env_factory: Callable[..., Any] | None
                 return
             with queue_lock:
                 counts["ran"] += 1
-                counts["written_usd"] += line.get("cost_usd") or 0.0
                 if line["category"] in BREAKER_CATEGORIES:
                     counts["failing_in_a_row"] += 1
                     if counts["failing_in_a_row"] >= BREAKER_LIMIT and not breaker:
@@ -755,13 +808,6 @@ def _run(cfg: EvalConfig, prices: Prices, env_factory: Callable[..., Any] | None
                 else:
                     counts["failing_in_a_row"] = 0
             say(f"{task} seed {seed} attempt {attempt}: {line['category']}")
-
-    def record_unrecorded() -> None:
-        if ledger is not None:  # money settled for episodes that were dropped (Ctrl-C, a runner error)
-            dropped = ledger.spent_usd - ledger.prior_spent_usd - counts["written_usd"]
-            if dropped > 1e-12:
-                _write_json(os.path.join(run_dir, "budget.json"),
-                            {"unrecorded_usd": _read_unrecorded(run_dir) + dropped})
 
     threads = [threading.Thread(target=worker, args=(i,), name=f"eval-worker-{i}", daemon=True)
                for i in range(min(cfg.workers, max(1, len(todo))))]
@@ -778,12 +824,10 @@ def _run(cfg: EvalConfig, prices: Prices, env_factory: Callable[..., Any] | None
             t.join(30)
         if env_factory is None:
             _sweep_label(run_id)
-        record_unrecorded()
         raise
     finally:
         writer.close()
     if errors:
-        record_unrecorded()
         raise errors[0]
     lines = latest_lines(read_episodes(run_dir))
     stopped = breaker[0] if breaker else ("budget stop" if ledger is not None and ledger.stopped and pending
@@ -794,6 +838,7 @@ def _run(cfg: EvalConfig, prices: Prices, env_factory: Callable[..., Any] | None
 
 
 def _read_unrecorded(run_dir: str) -> float:
+    """What dropped episodes spent, in a folder from before the spend log."""
     path = os.path.join(run_dir, "budget.json")
     if not os.path.exists(path):
         return 0.0
@@ -834,8 +879,8 @@ def _sweep_label(run_id: str) -> None:
 
 
 # -- summary --------------------------------------------------------------------------------------------------------
-COST_NOTE = ("Costs are the budget ledger's record of settled calls; a call cut short (Ctrl-C, retries inside the "
-             "SDK) may still be billed, so they can slightly under-count.")
+COST_NOTE = ("Costs are the budget ledger's record. A call that timed out, lost its connection or was cut short may or "
+             "may not be billed; the budget counts it at the most it could cost, so it can over-count.")
 
 
 ARMS_NOTES = {
@@ -845,6 +890,9 @@ ARMS_NOTES = {
                                 "them and means nothing. The analysis is tools/double_check_analysis.py <run folder>.",
     feedback.VISIBLE_ARMS: "These rows are the visible-mistakes experiment's arms; the last row mixes them and means "
                            "nothing. The analysis is tools/visible_analysis.py <run folder>.",
+    feedback.FORCED_RECHECK_ARMS: "These rows are the forced-recheck experiment's arms, by final result; the last row "
+                                  "mixes them and means nothing. The analysis is tools/recheck_analysis.py <run folder> "
+                                  "(--pilot for the pilot).",
 }
 
 
@@ -1031,6 +1079,8 @@ def dry_run_report(cfg: EvalConfig, prices: Prices | None = None) -> dict[str, A
         report["tasks"][t] = {"seeds": [cfg.seed_list()[0], cfg.seed_list()[-1]], "attempts": cfg.attempts,
                               "episodes": len(per_seed) * cfg.attempts,
                               "max_steps": sorted({v[1] for v in per_seed.values()})}
+        if cfg.seed_numbers is not None:
+            report["tasks"][t]["seed_numbers"] = cfg.seed_list()
         sizes += [per_seed[s] for _t, s, _a in episodes if _t == t]
     if cfg.arms:
         report["arms"] = {**feedback.config_block(cfg.tasks), "sizing_seed": feedback.SIZING_SEED}
@@ -1045,7 +1095,8 @@ def render_dry_run(r: dict[str, Any]) -> str:
     out = [f"Dry run: agent {r['agent']}, split {r['split']}, {r['episodes']} episodes (no container started, no "
            "call made)"]
     for t, d in r["tasks"].items():
-        out.append(f"  {t}: seeds {d['seeds'][0]}-{d['seeds'][1]} x {d['attempts']} attempt(s) = {d['episodes']} "
+        seeds = " ".join(map(str, d["seed_numbers"])) if "seed_numbers" in d else f"{d['seeds'][0]}-{d['seeds'][1]}"
+        out.append(f"  {t}: seeds {seeds} x {d['attempts']} attempt(s) = {d['episodes']} "
                    f"episodes, max_steps {', '.join(map(str, d['max_steps']))}")
     if "arms" in r:
         a = r["arms"]

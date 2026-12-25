@@ -149,7 +149,7 @@ class Env:
             raise ValueError("Env runs agents in Docker only (runner='docker'); the local runner is for our own "
                              "scripted actors")
         self.task_name = task
-        self.task: ModuleType = registry.load_task(task, tasks_dir)
+        self.task: Any = self._load_task(task, tasks_dir)
         self.tasks_dir = tasks_dir
         self.run_id = check_label("run_id", run_id) if run_id is not None else f"env-{uuid.uuid4().hex[:12]}"
         self.labels = dict(labels or {})
@@ -160,6 +160,10 @@ class Env:
         self._clock = clock
         self._ep: _Episode | None = None
         self._closed = False
+
+    def _load_task(self, task: str, tasks_dir: str | None) -> ModuleType:
+        """What gives ``generate(seed)`` and ``prompt(instance)``."""
+        return registry.load_task(task, tasks_dir)
 
     # -- lifecycle -----------------------------------------------------------------------------------------------
     def __enter__(self) -> Env:

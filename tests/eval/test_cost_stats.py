@@ -2,11 +2,12 @@
 
 import math
 import threading
+from fractions import Fraction
 
 import pytest
 
 from statebench.eval import stats
-from statebench.eval.cost import BudgetLedger, PriceError, Prices, estimate
+from statebench.eval.cost import BudgetLedger, PriceError, Prices, SpendLog, SpendLogError, estimate
 from statebench.eval.protocol import BudgetStop, Usage
 from tests.eval._fakes import TEST_MODEL, fake_prices
 
@@ -271,3 +272,65 @@ def test_prior_spend_counts_against_the_cap():
     assert led.reserve(TEST_MODEL, 250_000, 0) == 0.25
     with pytest.raises(BudgetStop):
         led.reserve(TEST_MODEL, 1, 0)
+
+
+# -- the spend log --------------------------------------------------------------------------------------------------
+def _spend(tmp_path, cap=1.0, opening=Fraction(0)):
+    log = SpendLog(tmp_path / "spend.jsonl", opening)
+    return BudgetLedger(cap, fake_prices(), log=log)
+
+
+def test_the_spend_log_counts_settled_costs_and_open_reservations(tmp_path):
+    path = tmp_path / "spend.jsonl"
+    assert SpendLog.spent(path) is None
+    led = _spend(tmp_path, opening=Fraction("0.05"))
+    a = led.reserve(TEST_MODEL, 1000, 100)
+    assert SpendLog.spent(path) == Fraction("0.0511")  # on disk before the call is made
+    led.reserve(TEST_MODEL, 1000, 100)  # never settled
+    led.settle(a, TEST_MODEL, Usage(1, 10, 5))
+    assert SpendLog.spent(path) == Fraction("0.05") + Fraction("0.0011") + Fraction("0.000015")
+    again = _spend(tmp_path, opening=Fraction(99))  # the log is there: its own record counts, not a new opening
+    assert again.spent_usd == pytest.approx(0.051115)
+    b = again.reserve(TEST_MODEL, 1000, 100)
+    again.settle(b, TEST_MODEL, Usage(1, 1000, 100))
+    assert SpendLog.spent(path) == Fraction("0.052215")
+
+
+def test_a_line_cut_short_by_a_kill_is_safe(tmp_path):
+    path = tmp_path / "spend.jsonl"
+    led = _spend(tmp_path)
+    led.settle(led.reserve(TEST_MODEL, 1000, 100), TEST_MODEL, Usage(1, 10, 5))
+    whole = path.read_bytes()
+    lines = whole.splitlines(keepends=True)
+    for cut in range(1, len(lines[2])):  # the cost was not finished: the full reservation counts
+        path.write_bytes(whole[:-cut])
+        assert SpendLog.spent(path) == Fraction("0.0011")
+    _spend(tmp_path)
+    assert path.read_bytes() == b"".join(lines[:2])  # the half line is gone before anything is added
+    path.write_bytes(lines[0][:5])  # not even the opening line: as if there were no log
+    assert SpendLog.spent(path) is None
+    assert _spend(tmp_path, opening=Fraction("0.5")).spent_usd == 0.5
+
+
+@pytest.mark.parametrize("line", [b"garbage\n", b"\n", b'{"op": "settle", "call": 7, "usd": "0"}\n', b"[]\n",
+                                  b'{"op": "opening", "usd": "0"}\n', b'{"op": "reserve", "call": 0, "usd": "-1"}\n',
+                                  b'{"op": "other", "usd": "0"}\n'])
+def test_a_damaged_spend_log_is_refused(tmp_path, line):
+    _spend(tmp_path)
+    path = tmp_path / "spend.jsonl"
+    path.write_bytes(path.read_bytes() + line)
+    with pytest.raises(SpendLogError, match="line 2 is damaged"):
+        SpendLog.spent(path)
+
+
+def test_no_call_without_its_record(tmp_path, monkeypatch):
+    led = _spend(tmp_path)
+    before = (tmp_path / "spend.jsonl").read_bytes()
+
+    def full(_fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("statebench.eval.cost.os.fsync", full)
+    with pytest.raises(OSError):
+        led.reserve(TEST_MODEL, 1000, 100)
+    assert led.reserved_usd == 0 and (tmp_path / "spend.jsonl").read_bytes() == before

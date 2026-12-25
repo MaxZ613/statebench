@@ -57,7 +57,7 @@ def test_check_and_wrong_are_received_plus_one_sentence():
 
 def test_every_second_chance_arm_has_its_own_message():
     assert set(feedback_env.MESSAGES) == set(feedback.SECOND_CHANCE) and feedback.FORMS not in feedback_env.MESSAGES
-    assert len(set(feedback_env.MESSAGES.values())) == 5
+    assert len(set(feedback_env.MESSAGES.values())) == 6  # wrong_only has the text of wrong
 
 
 def test_each_set_is_pinned_to_its_version():
@@ -194,12 +194,12 @@ def test_a_failed_first_export_on_a_live_container_gives_null_and_the_message_is
 
 
 def test_a_budget_stop_after_the_message_is_replayed_whole_on_resume(tmp_path, monkeypatch):
-    big = response([tool("t1", "submit", {})], "tool_use", use=usage(100, 140_000))  # the next call can't be covered
-    line, *_ = play(tmp_path, monkeypatch, F, [big], hashing(grade_as(1.0), "aa"), budget_usd=0.1, max_tokens=160_000)
+    big = response([tool("t1", "submit", {})], "tool_use", use=usage(100, 17_500))  # the next call can't be covered
+    line, *_ = play(tmp_path, monkeypatch, F, [big], hashing(grade_as(1.0), "aa"), budget_usd=0.0125, max_tokens=20_000)
     assert line["category"] == "budget_stop" and not line["scored"]
     assert line["double_check"]["message_sent"] and line["double_check"]["final_archive_sha256"] is None
     line, *_ = play(tmp_path, monkeypatch, F, [submit("t1"), submit("t2")], hashing(grade_as(1.0, 1.0), "cc", "cc"),
-                    budget_usd=5.0, max_tokens=160_000, resume=str(tmp_path / "r1"))
+                    budget_usd=5.0, max_tokens=20_000, resume=str(tmp_path / "r1"))
     assert line["scored"] and line["double_check"]["first_archive_sha256"] == "cc"
     assert line["double_check"]["first_cost_usd"] < 0.01  # this episode's own, not the stopped one's
 
@@ -309,8 +309,9 @@ def test_a_change_to_one_set_leaves_the_other_alone(tmp_path, monkeypatch):
 
 def test_an_unscored_episode_is_retried_once(tmp_path, monkeypatch):
     for n in range(3):
-        client = FakeClient([submit("t1"), APIConnectionError("x")])
+        client = FakeClient([submit("t1")] + [APIConnectionError("x")] * 3)
         monkeypatch.setattr(ca, "make_client", lambda c=client: c)
+        monkeypatch.setattr(ca, "_sleep", lambda _s: None)
         kw = {"resume": str(tmp_path / "r1"), "retry_unscored": True} if n else {}
         res = run_eval(cfg(tmp_path, F, **kw), env_factory=Factory(grade_as(1.0)))
         assert res.ran == (1 if n < 2 else 0), n

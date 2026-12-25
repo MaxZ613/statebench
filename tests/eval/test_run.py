@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+from fractions import Fraction
 
 import pytest
 
@@ -466,17 +467,95 @@ def test_ctrl_c_records_what_dropped_episodes_spent(tmp_path, monkeypatch):
         run_eval(cfg(tmp_path, agent=MODEL, seeds=2, budget_usd=1.0), env_factory=Factory(hooks={"hang": hang}),
                  prices=fake_prices())
     run_dir = os.path.join(str(tmp_path), "r1")
-    assert runmod._read_unrecorded(run_dir) == pytest.approx(0.0011)
+    assert runmod._prior_spend(run_dir) == Fraction("0.0011")
     assert not os.path.exists(os.path.join(run_dir, "episodes.jsonl")) or lines_of(run_dir) == []
+
+
+def test_a_folder_without_a_spend_log_resumes_with_what_it_holds(tmp_path, monkeypatch):
+    install_stub(monkeypatch, [{"tool": "submit"}])
+    res = run_eval(cfg(tmp_path, agent=MODEL, seeds=1, budget_usd=1.0, max_tokens=100), env_factory=Factory(),
+                   prices=fake_prices())
+    os.unlink(os.path.join(res.run_dir, "spend.jsonl"))
+    line = lines_of(res.run_dir)[0]
+    with open(os.path.join(res.run_dir, "episodes.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({**line, "category": "budget_stop"}) + "\n")
+    with open(os.path.join(res.run_dir, "budget.json"), "w", encoding="utf-8") as fh:
+        json.dump({"unrecorded_usd": 0.01}, fh)
+    again = cfg(tmp_path, agent=MODEL, seeds=1, budget_usd=1.0, max_tokens=100, resume=res.run_dir)
+    res2 = run_eval(again, env_factory=Factory(), prices=fake_prices())
+    assert res2.budget["prior_spent_usd"] == pytest.approx(0.0122)  # both lines and the dropped spend, once
+    assert runmod._prior_spend(res.run_dir) == Fraction("0.0133")
+    # nothing left to play: nothing is added
+    assert run_eval(again, env_factory=Factory(), prices=fake_prices()).budget["spent_usd"] == pytest.approx(0.0133)
+
+
+KILLED = """
+import json, os, sys
+from statebench.eval import run as runmod
+from statebench.eval.claude_agent import ClaudeAgent  # the real agent and the real ledger
+import statebench.eval.claude_agent as ca
+from tests.eval._fakes import TEST_MODEL, Factory, fake_prices
+from tests.eval.fake_anthropic import bash, response, usage
+
+out, bill, die_at, resume = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] or None
+
+
+class Client:
+    n = 0
+
+    @property
+    def messages(self):
+        return self
+
+    def create(self, **kw):
+        Client.n += 1
+        used = usage(0, kw["max_tokens"])
+        with open(bill, "a") as fh:  # what the provider bills: the whole output of this call
+            fh.write(f"{kw['max_tokens']}\\n")
+            fh.flush()
+        if Client.n == die_at:
+            os._exit(9)
+        return response([bash(f"t{Client.n}", "ls")], "tool_use", use=used)
+
+
+ca.make_client = Client
+runmod.run_eval(runmod.EvalConfig(agent=f"claude:{TEST_MODEL}", tasks=("toy_sum",), seeds=1, out_dir=out, run_id="r1",
+                                  budget_usd=CAP, max_tokens=10_000, resume=resume), env_factory=Factory(),
+                prices=fake_prices())
+"""
+
+
+def test_a_killed_run_forgets_no_money(tmp_path):
+    """The process ends abruptly in the middle of a call, twice; the third run goes on until the cap."""
+    cap, per_call = 0.1, 0.01  # 10,000 output tokens at $1 per million
+    bill = tmp_path / "bill.txt"
+    run_dir = os.path.join(str(tmp_path), "r1")
+    root = os.path.dirname(SRC)
+    codes = []
+    for die_at, resume in ((3, ""), (2, run_dir), (0, run_dir)):
+        r = subprocess.run([sys.executable, "-c", KILLED.replace("CAP", str(cap)), str(tmp_path), str(bill),
+                            str(die_at), resume], cwd=root, env={**os.environ, "PYTHONPATH": SRC + os.pathsep + root},
+                           capture_output=True, text=True, timeout=120)
+        codes.append(r.returncode)
+        lock = os.path.join(run_dir, runmod.LOCK_NAME)
+        if r.returncode == 9:
+            os.unlink(lock)  # a killed run leaves it; the user removes it by hand
+        else:
+            assert r.returncode == 0, r.stderr
+    billed = len(bill.read_text().split())
+    assert codes == [9, 9, 0]
+    assert 5 < billed <= round(cap / per_call), billed  # the last run made calls, and the whole bill is in the cap
+    assert lines_of(run_dir)[-1]["category"] == "budget_stop"
+    assert billed * per_call <= float(runmod._prior_spend(run_dir)) <= cap
 
 
 def test_the_summary_command_keeps_the_budget_and_notes_costs(tmp_path, monkeypatch, capsys):
     install_stub(monkeypatch, [None])
     res = run_eval(cfg(tmp_path, agent=MODEL, seeds=1, budget_usd=1.0), env_factory=Factory(), prices=fake_prices())
-    assert "under-count" in res.summary["cost_note"]
+    assert "over-count" in res.summary["cost_note"]
     assert cli_main(["summary", res.run_dir]) == 0
     out = capsys.readouterr().out
-    assert "Budget: spent $0.0011 of $1.00" in out and "under-count" in out
+    assert "Budget: spent $0.0011 of $1.00" in out and "over-count" in out
 
 
 # -- fix round ------------------------------------------------------------------------------------------------------

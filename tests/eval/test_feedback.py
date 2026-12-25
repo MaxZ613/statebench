@@ -296,12 +296,12 @@ def test_a_container_that_dies_during_the_silent_grade_ends_the_episode(tmp_path
 
 
 def test_a_budget_stop_after_the_first_submit_is_unscored_and_replayed_on_resume(tmp_path, monkeypatch):
-    # a call may cost up to $0.08 with 160,000 output tokens; the second call can't be covered once the first cost 7c
-    big = response([tool("t1", "submit", {})], "tool_use", use=usage(100, 140_000))
-    line, *_ = play(tmp_path, monkeypatch, V, [big], grade_as(0.0), budget_usd=0.1, max_tokens=160_000)
+    # a call may cost up to 1.04c with 20,000 output tokens; the second is not covered once the first cost 0.9c
+    big = response([tool("t1", "submit", {})], "tool_use", use=usage(100, 17_500))
+    line, *_ = play(tmp_path, monkeypatch, V, [big], grade_as(0.0), budget_usd=0.0125, max_tokens=20_000)
     assert line["category"] == "budget_stop" and not line["scored"] and line["first"]["reward"] == 0.0
     line, *_ = play(tmp_path, monkeypatch, V, [submit("t1"), submit("t2")], grade_as(0.0, 1.0), budget_usd=5.0,
-                    max_tokens=160_000, resume=str(tmp_path / "r1"))
+                    max_tokens=20_000, resume=str(tmp_path / "r1"))
     assert line["scored"] and line["reward"] == 1.0
 
 
@@ -428,8 +428,9 @@ def test_resume_refuses_changed_arms(tmp_path, monkeypatch, attr, value):
 
 def test_an_unscored_arm_episode_is_retried_once(tmp_path, monkeypatch):
     for n in range(3):
-        client = FakeClient([APIConnectionError("x")])
+        client = FakeClient([APIConnectionError("x")] * 3)
         monkeypatch.setattr(ca, "make_client", lambda c=client: c)
+        monkeypatch.setattr(ca, "_sleep", lambda _s: None)
         kw = {"resume": str(tmp_path / "r1"), "retry_unscored": True} if n else {}
         res = run_eval(cfg(tmp_path, V, **kw), env_factory=Factory(grade_as()))
         assert res.ran == (1 if n < 2 else 0), n

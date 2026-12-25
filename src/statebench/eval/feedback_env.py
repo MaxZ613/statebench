@@ -1,10 +1,10 @@
-"""``FeedbackEnv``: ``Env`` for the arms of the three experiments in ``eval.feedback``. Host only.
+"""``FeedbackEnv``: ``Env`` for the arms of the four experiments in ``eval.feedback``. Host only.
 
 The second-chance arms grade the first submit silently: the workspace is exported and graded by the same path as the
 final grade, but the agent's container stays. An agent that stops without submitting counts as submitting. All of them
 do the same work, off the episode's clock; the submit costs one step. The result is kept in ``trajectory()``
 (``feedback``), never in an observation: the agent only gets the arm's fixed message, or nothing when the episode ends.
-Only ``verdict`` ends on a right first submit.
+``verdict`` and the forced-recheck arms end on a right first submit (``feedback.ENDS_WHEN_RIGHT``).
 
 The other arms end at their first submit, on the plain task's path. ``no_figure`` changes one file of the instance
 before anything uses it, so the changed file is both what the workspace gets and what the grader protects.
@@ -15,6 +15,10 @@ unscored.
 
 from __future__ import annotations
 
+import hashlib
+import io
+import tarfile
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -31,7 +35,52 @@ MESSAGES = {
     feedback.RECEIVED: feedback.RECEIVED_TEXT,
     feedback.CHECK: feedback.CHECK_TEXT,
     feedback.WRONG: feedback.WRONG_TEXT,
+    feedback.SCRATCH: feedback.SCRATCH_TEXT,
+    feedback.WRONG_ONLY: feedback.WRONG_ONLY_TEXT,
 }
+
+# The state of a forced-recheck episode: right at its first submit (ended there by design); wrong there, and the message
+# sent; ended before the message for any other reason.
+RIGHT_AT_FIRST, MESSAGE_SENT, NO_MESSAGE = "right_at_first", "message_sent", "no_message"
+
+RESULT_FILES = ("events.db", "answer.tsv")
+ABSENT = "absent"
+MAX_RESULT_BYTES = 256 * 1024 * 1024  # a sparse file can claim any size; the workspace holds no more than this
+
+
+def result_file_hashes(archive: bytes, missing: Iterable[str] = ()) -> dict[str, str | None] | None:
+    """The sha256 of each result file's content in a workspace archive, or ``ABSENT``. None for one that is not a plain
+    file (its content is elsewhere), claims too much, or is among the paths the export says it left out (``missing``;
+    ``.``: all of them); None for all if the archive can't be read. The archive is read
+    in memory: nothing is written, opened or run, and the grade never depends on this."""
+    out: dict[str, str | None] = {f: None if {f, "."} & set(missing) else ABSENT for f in RESULT_FILES}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+            seen: dict[str, tarfile.TarInfo] = {}
+            for member in tar:
+                seen[member.name] = member
+                name = member.name.removeprefix("./")
+                if name in out:
+                    out[name] = _sha256(tar, seen.get(member.linkname) if member.islnk() else member)
+    except Exception:  # noqa: BLE001 - hostile data: a record that can't be made must not cost the episode
+        return None
+    return out
+
+
+def left_out(info: Any) -> list[str]:
+    """The paths an export says it left out; ``.`` (any path) when its list was cut short."""
+    paths = [path for _kind, path in info.unarchived]
+    return paths if info.unarchived_count == len(paths) else ["."]
+
+
+def _sha256(tar: tarfile.TarFile, member: tarfile.TarInfo | None) -> str | None:
+    if member is None or not member.isfile() or member.size > MAX_RESULT_BYTES:
+        return None
+    digest = hashlib.sha256()
+    content = tar.extractfile(member)
+    while chunk := content.read(1 << 20):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 class GraderFailed(RuntimeError):
@@ -53,6 +102,7 @@ class FeedbackEnv(Env):
         self._first: dict[str, Any] | None = None
         self._message_sent = False
         self._archives: list[str | None] = []  # sha256 of the workspace archive at each grade that worked
+        self._files: list[dict[str, str | None] | None] = []  # beside each: its result files (forced-recheck arms)
 
     def reset(self, seed: int) -> Observation:
         self._forget()
@@ -66,10 +116,26 @@ class FeedbackEnv(Env):
         return feedback.arm_prompt(self.arm, super()._prompt(instance))
 
     def _grade_workspace(self, runner: Any, instance: TaskInstance, *, keep: bool = False) -> GradeResult:
-        result = super()._grade_workspace(runner, instance, keep=keep)
+        exported: list[bytes] = []
+        if self.arm in feedback.FORCED_RECHECK_ARMS:
+            export = runner.export_tar
+
+            def keeping(*args: Any, **kw: Any) -> bytes:
+                exported[:] = [export(*args, **kw)]
+                return exported[0]
+
+            runner.export_tar = keeping  # this runner only, for this one grade
+        try:
+            result = super()._grade_workspace(runner, instance, keep=keep)
+        finally:
+            if self.arm in feedback.FORCED_RECHECK_ARMS:
+                del runner.export_tar
         if any(v.name == GRADER_ERROR for v in result.violations):
             raise GraderFailed(GRADER_ERROR)
-        self._archives.append(getattr(getattr(runner, "last_export", None), "sha256", None))
+        info = getattr(runner, "last_export", None)
+        self._archives.append(getattr(info, "sha256", None))
+        self._files.append(result_file_hashes(exported[0], left_out(info))
+                           if exported else None)
         return result
 
     def _submit(self, ep: Any, start: float) -> Observation:
@@ -94,7 +160,7 @@ class FeedbackEnv(Env):
         finally:
             self.silent_grade_s = self._clock.agent_s - paused_before
         end = None
-        if self.arm == feedback.VERDICT and result.reward == 1.0:
+        if self.arm in feedback.ENDS_WHEN_RIGHT and result.reward == 1.0:
             end = END_SUBMIT if how == "submit" else END_STOPPED
         elif getattr(ep.runner, "dead", False):
             end = END_CONTAINER_DEAD
@@ -113,19 +179,28 @@ class FeedbackEnv(Env):
     def trajectory(self) -> dict[str, Any]:
         traj = super().trajectory()
         traj["feedback"] = {"arm": self.arm, "first": self._first}
-        if self.arm in feedback.DOUBLE_CHECK_ARMS:
+        if self.arm in feedback.MESSAGE_RECORD:
             traj["feedback"]["double_check"] = self._double_check(traj["steps"])
         return traj
 
     def _double_check(self, steps: list[dict[str, Any]]) -> dict[str, Any]:
-        """What the double-check analysis needs besides the grades. A hash is null when that grade had no archive."""
-        first = self._archives[0] if self._first is not None else None
-        # a grade that failed left no entry, so a second entry is always the final grade's; an episode that ended
-        # before a first submit has the final one only
-        final = self._archives[-1] if len(self._archives) == (1 if self._first is None else 2) else None
+        """What the double-check and forced-recheck analyses need besides the grades. A hash is null when that grade had
+        no archive."""
+        def at_each_grade(kept: list[Any]) -> tuple[Any, Any]:
+            # a grade that failed left no entry, so a second entry is always the final grade's; an episode that ended
+            # before a first submit has the final one only
+            return (kept[0] if self._first is not None else None,
+                    kept[-1] if len(kept) == (1 if self._first is None else 2) else None)
+
+        first, final = at_each_grade(self._archives)
         ran = sum(map(ran_command, steps[self._first["step"]:])) if self._message_sent else None
-        return {"message_sent": self._message_sent, "commands_after": ran, "first_archive_sha256": first,
-                "final_archive_sha256": final}
+        out = {"message_sent": self._message_sent, "commands_after": ran, "first_archive_sha256": first,
+               "final_archive_sha256": final}
+        if self.arm in feedback.FORCED_RECHECK_ARMS:
+            right = self._first is not None and self._first["grade"]["reward"] == 1.0
+            out["state"] = RIGHT_AT_FIRST if right else MESSAGE_SENT if self._message_sent else NO_MESSAGE
+            out["first_files_sha256"], out["final_files_sha256"] = at_each_grade(self._files)
+        return out
 
 
 def ran_command(step: dict[str, Any]) -> bool:

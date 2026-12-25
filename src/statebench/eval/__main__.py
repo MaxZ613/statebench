@@ -49,12 +49,18 @@ def _tasks(values: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _seed_list(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split(","))
+
+
 def _common(p: argparse.ArgumentParser, *, repeats: bool) -> None:
     p.add_argument("--agent", required=True, help="oracle, null, random or claude:<model id>[:<effort>]")
     p.add_argument("--task", action="append", required=True, help="a task (repeat or comma-separate for several)")
     p.add_argument("--split", default="dev", choices=("dev", "train", "heldout"))
     p.add_argument("--first", type=int, default=None, help="first seed (default: the split's first)")
     p.add_argument("--seeds", type=int, required=True, help="number of seeds")
+    p.add_argument("--seed-list", type=_seed_list, default=None, metavar="N,N,...",
+                   help="exactly these seeds instead of --first (as many as --seeds says)")
     if repeats:
         p.add_argument("--repeats", type=int, default=3, help="times each seed runs (default 3)")
     else:
@@ -96,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
                          split=args.split, attempts=args.repeats if noise else args.attempts, workers=args.workers,
                          budget_usd=args.budget_usd, final=args.final, kind="noise" if noise else "run",
                          out_dir=args.out, run_id=args.run_id, resume=args.resume, dry_run=args.dry_run,
-                         max_tokens=args.max_tokens, retry_unscored=args.retry_unscored)
+                         max_tokens=args.max_tokens, retry_unscored=args.retry_unscored,
+                         seed_numbers=args.seed_list)
         if cfg.retry_unscored and not cfg.resume:
             raise ConfigError("--retry-unscored only applies with --resume")
         if cfg.dry_run:

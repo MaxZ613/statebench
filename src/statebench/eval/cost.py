@@ -11,6 +11,9 @@
   exactly (``fractions.Fraction``), so the cap is never passed by a rounding error. ``reserve`` raises ``BudgetStop``
   when spent + reserved + the call's worst case would pass the cap; reaching the cap exactly is allowed. After the
   first refusal the ledger is ``stopped``: every later ``reserve`` refuses too, and the runner starts no new episode.
+- **``SpendLog``** keeps the ledger's money on disk (``spend.jsonl`` in the run folder), so a run that is killed can't
+  forget it: a call's worst case is written and flushed before the call is made, its cost after it. A call with no
+  cost on record counts in full.
 - **The worst case of a call** is every input token at the higher of the input and cache-write prices (automatic
   caching may write the whole prompt, which costs 1.25 x input) plus every possible output token. For a tiered model
   the rates are the dearer of the two tiers, field by field, once the input estimate passes ``over_tokens / 1.3``
@@ -22,11 +25,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import threading
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
@@ -196,12 +201,102 @@ def _parse_tier(model: str, tier: Any) -> LongPrompt:
     return LongPrompt(n, rates)
 
 
+class SpendLogError(ValueError):
+    """The spend log holds something this module did not write: the money already spent is not known."""
+
+
+def _dollars(amount: Fraction) -> str:
+    """Prices are decimals per million tokens, so an amount is a short exact decimal."""
+    return format(Decimal(amount.numerator) / Decimal(amount.denominator), "f")
+
+
+class SpendLog:
+    """The append-only record of a run's money: one JSON line each for the opening amount (what the folder's older
+    records hold), a reservation before its call and the cost after it. Every line is on disk before the method
+    returns. The caller holds the run folder's lock; the ledger's own lock orders the lines."""
+
+    def __init__(self, path: str | os.PathLike[str], opening: Fraction = Fraction(0)) -> None:
+        """Go on with the log at ``path``, or start it with ``opening``, the dollars spent before there was a log."""
+        self.path = os.fspath(path)
+        spent, self._next, end = self._read(self.path)
+        if spent is None:
+            spent = opening
+        if os.path.exists(self.path) and os.path.getsize(self.path) != end:
+            with open(self.path, "r+b") as fh:  # the process died while writing the last line
+                fh.truncate(end)
+        if end == 0:
+            self._write({"op": "opening", "usd": _dollars(opening)})
+        self.prior = spent
+
+    @classmethod
+    def spent(cls, path: str | os.PathLike[str]) -> Fraction | None:
+        """The dollars on record: the opening amount, every settled cost, and in full every reservation that was never
+        settled. None: there is no log yet."""
+        return cls._read(os.fspath(path))[0]
+
+    @staticmethod
+    def _read(path: str) -> tuple[Fraction | None, int, int]:
+        """(dollars or None, the next free call number, bytes of complete lines). A last line that was cut short is
+        left out: an unfinished reservation's call was never made, an unfinished cost leaves its reservation open."""
+        if not os.path.exists(path):
+            return None, 0, 0
+        with open(path, "rb") as fh:
+            data = fh.read()
+        end = data.rfind(b"\n") + 1
+        total: Fraction | None = None
+        open_calls: dict[int, Fraction] = {}
+        n = 0
+        for number, raw in enumerate(data[:end].splitlines(), 1):
+            try:
+                row = json.loads(raw)
+                op, usd = row["op"], Fraction(row["usd"])
+                if usd < 0 or (op == "opening") != (number == 1):
+                    raise ValueError
+                if op == "opening":
+                    total = usd
+                elif op == "reserve" and row["call"] == n:
+                    open_calls[n] = usd
+                    n += 1
+                elif op == "settle":
+                    del open_calls[row["call"]]
+                    total += usd
+                else:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, ZeroDivisionError):
+                raise SpendLogError(f"{os.path.basename(path)} line {number} is damaged, so the money already spent "
+                                    "is not known") from None
+        return (None if total is None else total + sum(open_calls.values())), n, end
+
+    def _write(self, row: dict[str, Any]) -> None:
+        with open(self.path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            line = json.dumps(row).encode("ascii") + b"\n"
+            try:
+                if fh.write(line) != len(line):
+                    raise OSError(f"could not write all of {os.path.basename(self.path)}")
+                os.fsync(fh.fileno())
+            except OSError:
+                with contextlib.suppress(OSError):
+                    fh.truncate(start)  # half a line must not run into the next one
+                raise
+
+    def reserve(self, usd: Fraction) -> int:
+        call = self._next
+        self._write({"op": "reserve", "call": call, "usd": _dollars(usd)})
+        self._next += 1
+        return call
+
+    def settle(self, call: int, usd: Fraction) -> None:
+        self._write({"op": "settle", "call": call, "usd": _dollars(usd)})
+
+
 class BudgetLedger:
     """The run's hard dollar cap (``protocol.Ledger``). Thread-safe."""
 
-    def __init__(self, cap_usd: float, prices: Prices, *, prior_spent_usd: float = 0.0) -> None:
+    def __init__(self, cap_usd: float, prices: Prices, *, prior_spent_usd: float = 0.0,
+                 log: SpendLog | None = None) -> None:
         """``prior_spent_usd``: what earlier invocations of the same run already spent (resume); it counts against
-        the cap."""
+        the cap. ``log`` records every reservation and cost, and brings its own prior spend instead."""
         if isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float)) or not math.isfinite(cap_usd) \
                 or cap_usd <= 0:
             raise ValueError(f"the budget must be a positive number of dollars, got {cap_usd!r}")
@@ -210,13 +305,15 @@ class BudgetLedger:
         self._lock = threading.Lock()
         if not math.isfinite(prior_spent_usd) or prior_spent_usd < 0:
             raise ValueError(f"prior spend must be a non-negative number, got {prior_spent_usd!r}")
-        self.prior_spent_usd = float(prior_spent_usd)
-        self._spent = Fraction(str(float(prior_spent_usd)))
+        self._log = log
+        self._spent = log.prior if log is not None else Fraction(str(float(prior_spent_usd)))
+        self.prior_spent_usd = float(self._spent)
         self._reserved = Fraction(0)
         self._stopped = False
         self._calls = 0
         self._usage: dict[str, Usage] = {}
-        self._open: dict[float, list[Fraction]] = {}  # open reservations: the float handed out -> exact amounts
+        # open reservations: the float handed out -> exact amounts, each with its number in the log
+        self._open: dict[float, list[tuple[Fraction, int | None]]] = {}
 
     def reserve(self, model: str, input_tokens: int, max_output_tokens: int) -> float:
         for name, n in (("input_tokens", input_tokens), ("max_output_tokens", max_output_tokens)):
@@ -231,10 +328,11 @@ class BudgetLedger:
                 raise BudgetStop(f"the next call could cost up to ${float(amount):.4f}; spent "
                                  f"${float(self._spent):.4f} + reserved ${float(self._reserved):.4f} of the "
                                  f"${float(self.cap):.2f} budget")
+            call = self._log.reserve(amount) if self._log is not None else None  # on disk before the call is made
             self._reserved += amount
             handle = float(amount)
             # The caller gets a float back; settle() looks the exact amount up by it, so nothing is lost to rounding.
-            self._open.setdefault(handle, []).append(amount)
+            self._open.setdefault(handle, []).append((amount, call))
             return handle
 
     def settle(self, reserved: float, model: str, usage: Usage) -> float:
@@ -243,13 +341,15 @@ class BudgetLedger:
             pending = self._open.get(reserved)
             if not pending:
                 raise ValueError(f"settle() of {reserved!r}, which is not an open reservation")
-            amount = pending.pop()
+            amount, call = pending.pop()
             if not pending:
                 del self._open[reserved]
             self._reserved -= amount
             self._spent += cost
             self._calls += 1
             self._usage[model] = self._usage.get(model, Usage()) + usage
+            if self._log is not None:
+                self._log.settle(call, cost)
         return float(cost)
 
     @property

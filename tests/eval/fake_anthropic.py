@@ -18,10 +18,12 @@ class APIError(Exception):
 class APIStatusError(APIError):
     """Mimics the SDK's status error: ``status_code``, ``type``, ``body`` and a message that must never be reported."""
 
-    def __init__(self, status_code: int, type_: str, message: str = "secret body text") -> None:
+    def __init__(self, status_code: int, type_: str, message: str = "secret body text",
+                 headers: dict[str, str] | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.type = type_
+        self.response = SimpleNamespace(headers=headers or {})
         self.message = message
         self.body = {"type": "error", "error": {"type": type_, "message": message}}
 

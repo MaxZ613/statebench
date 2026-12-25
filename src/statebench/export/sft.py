@@ -48,6 +48,9 @@ class ExportError(Exception):
     """A run folder or trajectory that cannot be exported (the message names the file)."""
 
 
+NOT_FOR_TRAINING = "its tasks ask never to be used as training data; nothing was exported"
+
+
 def tool_schemas() -> list[dict[str, Any]]:
     """The agent's tools (``bash``, ``submit``) as OpenAI-style function schemas."""
     return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
@@ -199,6 +202,16 @@ def export_run(run_dir: str, *, keep_thinking: bool, counts: dict[str, int]) -> 
     """Export lines for one run folder; ``counts`` gets ``kept``, ``skipped_<reason>`` and ``episodes`` added."""
     if not os.path.isdir(run_dir):
         raise ExportError(f"{run_dir}: not a folder")
+    config = os.path.join(run_dir, "config.json")
+    if os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                refused = bool(json.load(fh).get("not_for_training"))
+        except (ValueError, AttributeError):
+            raise ExportError(f"{config}: not readable, so whether the run may be used for training is not known"
+                              ) from None
+        if refused:
+            raise ExportError(f"{run_dir}: {NOT_FOR_TRAINING}")
     if not os.path.exists(os.path.join(run_dir, "episodes.jsonl")):
         # A run that died before its first episode has no file: count it, say so, carry on.
         counts["runs_without_episodes"] += 1
@@ -213,6 +226,8 @@ def export_run(run_dir: str, *, keep_thinking: bool, counts: dict[str, int]) -> 
             raise ExportError(f"{run_dir}: episodes.jsonl has a line without task, seed and attempt")
         if any(isinstance(ln[k], bool) or not isinstance(ln[k], int) for k in ("seed", "attempt")):
             raise ExportError(f"{run_dir}: episodes.jsonl has a line whose seed or attempt is not an integer")
+        if ln.get("not_for_training"):  # also when config.json is gone
+            raise ExportError(f"{run_dir}: {NOT_FOR_TRAINING}")
     out = []
     for ln in latest_lines(lines):
         counts["episodes"] += 1

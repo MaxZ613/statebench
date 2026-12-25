@@ -17,6 +17,7 @@ from statebench.eval import claude_agent as ca
 from statebench.eval.claude_agent import (CONTINUE_TEXT, CUT_TOOL_TEXT, NOT_RUN_TEXT, SYSTEM, TOOL_PROMPT_ALLOWANCE,
                                           TOOLS, ClaudeAgent, SDKMissing)
 from statebench.eval.protocol import Agent, AgentError, BudgetStop, Usage
+from statebench.eval.run import NONSTREAMING_MAX_TOKENS
 from tests.eval.fake_anthropic import APIConnectionError, APIStatusError, APITimeoutError, Block, BodyOnlyStatusError
 from tests.eval.fake_anthropic import APIError as FakeAPIError
 from tests.eval.fake_anthropic import (FakeClient, bash, check_order, check_pairing, response, text, thinking, tool,
@@ -51,6 +52,14 @@ class FakeLedger:
         self.events.append(("settle", reserved, model, usage))
         self.log.append("settle")
         return 0.0
+
+
+@pytest.fixture(autouse=True)
+def waits(monkeypatch):
+    """The waits between tries, which no test sits through."""
+    out: list[float] = []
+    monkeypatch.setattr(ca, "_sleep", out.append)
+    return out
 
 
 @pytest.fixture(autouse=True)
@@ -348,14 +357,78 @@ def test_no_tool_use_on_other_stop_reason_stops():
     (APIConnectionError("secret body text"), "connection: APIConnectionError"),
     (APITimeoutError("secret body text"), "connection: APITimeoutError"),
 ])
-def test_api_error(exc, detail):
-    agent, client, ledger = make([exc])
+def test_api_error(exc, detail, waits):
+    agent, client, ledger = make([exc] * 3)
     with pytest.raises(AgentError) as ei:
         agent.act(None)
     assert ei.value.category == "api_error" and ei.value.detail == detail
     assert "secret" not in str(ei.value) and ei.value.__cause__ is None and ei.value.__suppress_context__
-    assert ledger.events[-1] == ("settle", 1.0, MODEL, Usage())
-    assert agent.usage() == Usage()
+    assert len(client.calls) == ledger.reserves == 3 and len(waits) == 2
+    if isinstance(exc, APIStatusError):  # the server refused it: not billed
+        booked = Usage()
+    else:  # it may have been billed: every try at its reserved worst case
+        booked = Usage(calls=1, cache_write_tokens=ledger.events[0][2], output_tokens=16000)
+    assert [e for e in ledger.events if e[0] == "settle"] == [("settle", 1.0 + n, MODEL, booked) for n in range(3)]
+    assert agent.usage() == booked + booked + booked
+
+
+def test_a_try_after_a_timeout_goes_on_and_keeps_the_first_ones_cost():
+    agent, client, ledger = make([APITimeoutError("x"), response([bash("t1", "ls")], "tool_use")])
+    assert agent.act(None) == {"tool": "bash", "command": "ls"}
+    assert client.calls[0] == client.calls[1] and ledger.events[0][2] == ledger.events[2][2]
+    assert ledger.events[1][3].output_tokens == 16000 and ledger.events[3][3] == Usage(1, 100, 20)
+
+
+def test_no_budget_for_another_try_is_a_budget_stop():
+    agent, client, ledger = make([APITimeoutError("x")], ledger=FakeLedger(stop_at=1))
+    with pytest.raises(BudgetStop):
+        agent.act(None)
+    assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize("code,headers,tries", [
+    (400, {}, 1), (401, {}, 1), (404, {}, 1), (413, {}, 1), (408, {}, 3), (409, {}, 3), (429, {}, 3), (500, {}, 3),
+    (529, {"x-should-retry": "false"}, 1), (400, {"x-should-retry": "true"}, 3)])
+def test_the_same_errors_are_tried_again_as_by_the_sdk(code, headers, tries):
+    agent, client, ledger = make([APIStatusError(code, "api_error", headers=headers)] * 3)
+    with pytest.raises(AgentError):
+        agent.act(None)
+    assert len(client.calls) == ledger.reserves == tries
+
+
+def test_waits_between_tries(waits):
+    errors = [APIStatusError(429, "rate_limit_error", headers=h) for h in
+              ({}, {"retry-after": "7"}, {"retry-after-ms": "1500", "retry-after": "7"}, {"retry-after": "0"},
+               {"retry-after": "Wed, 21 Oct 2099 07:28:00 GMT"})]
+    got = [ca._wait_s(e, 1) for e in errors]
+    assert 0.375 <= got[0] <= 0.5 and got[1:3] == [7.0, 1.5] and 0.375 <= got[3] <= 0.5 and got[4] > 1e6
+    assert 0.75 <= ca._wait_s(APIConnectionError("x"), 2) <= 1.0 and ca._wait_s(APIConnectionError("x"), 99) <= 8.0
+
+
+def test_the_retry_rules_match_the_installed_sdk():
+    sdk = pytest.importorskip("anthropic")
+    httpx = pytest.importorskip("httpx2")
+    from anthropic import _constants  # noqa: PLC0415
+    assert ca.TRIES == _constants.DEFAULT_MAX_RETRIES + 1
+    assert (ca.FIRST_WAIT_S, ca.LONGEST_WAIT_S) == (_constants.INITIAL_RETRY_DELAY, _constants.MAX_RETRY_DELAY)
+    client = sdk.Anthropic(api_key="fake", max_retries=0)
+    agent, _, _ = make([])
+    agent._errors = ca._error_classes(client)
+    for code in (400, 401, 403, 404, 408, 409, 413, 422, 429, 500, 502, 503, 529):
+        for told in (None, "true", "false"):
+            r = httpx.Response(code, headers={} if told is None else {"x-should-retry": told},
+                               request=httpx.Request("POST", "http://localhost"))
+            assert agent._again(sdk.APIStatusError("x", response=r, body=None)) == client._should_retry(r), (code, told)
+    client._calculate_nonstreaming_timeout(NONSTREAMING_MAX_TOKENS, None)
+    with pytest.raises(ValueError):
+        client._calculate_nonstreaming_timeout(NONSTREAMING_MAX_TOKENS + 1, None)
+
+
+def test_an_unreadable_answer_is_booked_at_the_worst_case():
+    agent, client, ledger = make([json.JSONDecodeError("x", "y", 0)])
+    with pytest.raises(ValueError):
+        agent.act(None)
+    assert len(client.calls) == 1 and ledger.events[-1][3].output_tokens == 16000
 
 
 def test_other_exception_propagates_after_zero_settle():
@@ -369,7 +442,7 @@ def test_other_exception_propagates_after_zero_settle():
 def test_status_type_from_body_only():
     for body, detail in [({"error": {"type": "rate_limit_error", "message": "secret"}}, "status 429 rate_limit_error"),
                          ({"error": {"type": "Secret Free Text"}}, "status 429"), ("secret", "status 429")]:
-        agent, client, _ = make([BodyOnlyStatusError(429, body)])
+        agent, client, _ = make([BodyOnlyStatusError(429, body)] * 3)
         with pytest.raises(AgentError) as ei:
             agent.act(None)
         assert ei.value.detail == detail and "secret" not in str(ei.value).lower()
@@ -383,11 +456,11 @@ def test_base_api_error_hides_message():
 
 
 def test_no_call_after_api_error():
-    agent, client, ledger = make([APIStatusError(500, "api_error"), response([text("x")], "end_turn")])
+    agent, client, ledger = make([APIStatusError(500, "api_error")] * 3 + [response([text("x")], "end_turn")])
     with pytest.raises(AgentError):
         agent.act(None)
     assert agent.act(None) is None
-    assert len(client.calls) == 1 and ledger.reserves == 1  # never retried by the agent
+    assert len(client.calls) == 3 and ledger.reserves == 3  # the failed call's own tries, nothing after them
 
 
 def test_sdk_module_error_classes(monkeypatch):
@@ -411,7 +484,7 @@ def test_sdk_module_error_classes(monkeypatch):
     for exc, detail in [(SdkStatus(), "status 401 authentication_error"), (SdkConn("secret"), "connection: SdkConn")]:
         log: list[str] = []
         ledger = FakeLedger(log=log)
-        agent = ClaudeAgent(MODEL, ledger=ledger, client=BareClient([exc], log))
+        agent = ClaudeAgent(MODEL, ledger=ledger, client=BareClient([exc] * 3, log))
         agent.start(PROMPT, LIMITS)
         with pytest.raises(AgentError) as ei:
             agent.act(None)
@@ -690,7 +763,7 @@ def test_make_client_uses_no_key(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "anthropic", FakeModule)
     assert ca.make_client() == "client"
-    assert seen == {"args": (), "kwargs": {}}
+    assert seen == {"args": (), "kwargs": {"max_retries": 0}}  # no key, and no tries the ledger can't see
 
 
 def test_lazy_client_at_first_act(monkeypatch):

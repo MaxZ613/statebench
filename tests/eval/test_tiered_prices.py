@@ -286,11 +286,10 @@ def test_resume_counts_the_exact_prior_spend(tmp_path, monkeypatch):
     assert [ln["category"] for ln in res.lines] == ["check:answer_correct", "budget_stop"]
     first = res.lines[0]["cost_usd"]
     assert first == pytest.approx(exact, abs=1e-6)
-    # resumed with a larger cap: the prior spend is the exact figure the line recorded (dearer-tier pricing of the
+    # resumed with a larger cap: the prior spend is the exact figure the spend log holds (dearer-tier pricing of the
     # summed usage would have been about $0.0578, over this $0.05 cap, and refused the resume)
     res2 = _haiku_run(tmp_path, monkeypatch, seeds=2, budget_usd=0.05, resume=res.run_dir)
-    assert res2.budget["prior_spent_usd"] == pytest.approx(first, abs=1e-12)
-    assert res2.budget["prior_spent_usd"] == pytest.approx(exact, abs=1e-6)
+    assert res2.budget["prior_spent_usd"] == pytest.approx(exact, abs=1e-12)  # not the line's rounded figure
     new = [ln for ln in res2.lines if ln["seed"] == 1 and ln["category"] != "budget_stop"]
     assert len(new) == 1 and new[0]["cost_usd"] == pytest.approx(exact, abs=1e-6)
 

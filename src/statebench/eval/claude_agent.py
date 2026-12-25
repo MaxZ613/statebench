@@ -6,7 +6,10 @@ params or a grade.
 
 - The ``anthropic`` SDK is imported only by ``make_client()`` (and, to recognise its error classes, when a call
   fails), so importing this module needs neither the SDK nor a key. Credentials come only from the SDK's own lookup.
-- Every call is reserved on the run's ``Ledger`` before it is made and settled after with the real usage.
+- Every try of a call is reserved on the run's ``Ledger`` before it is made and settled after with the real usage. The
+  SDK's own hidden retries are off; ``_call`` makes the same number of tries, on the same errors, after the same waits.
+  A try that timed out or lost its connection may have been billed, so it is settled at its worst case; one the server
+  refused (an error status) costs nothing.
   ``cost_usd()`` adds up what each settle returned: the episode's exact dollars, each call on its own price tier.
 - Each response's ``content`` is appended back to the conversation unchanged; ``transcript()`` holds JSON-safe copies
   of the messages and nothing else (no key, no headers, no request options).
@@ -14,7 +17,10 @@ params or a grade.
 
 from __future__ import annotations
 
+import email.utils
 import json
+import random
+import time
 from fractions import Fraction
 from typing import Any
 
@@ -59,6 +65,11 @@ MAX_BAD_INPUTS = 3  # invalid tool inputs in a row; the third ends the episode w
 MAX_CUTS = 2  # "continue" answers to max_tokens in a row; the next cut stops the agent
 MAX_PAUSES = 5  # pause_turn re-sends in a row before the response counts as bad
 
+TRIES = 3  # of one call: the SDK's own default (2 retries), made here so that each try is reserved
+FIRST_WAIT_S, LONGEST_WAIT_S = 0.5, 8.0  # the SDK's waits between tries, when the server does not name one
+LONGEST_SLEEP_S = 4_294_967.0  # time.sleep() raises above this on Windows
+_sleep = time.sleep
+
 SDK_MISSING = ("the Claude agent needs the 'anthropic' package, which is not installed; installing it needs the "
                "user's approval")
 
@@ -73,7 +84,7 @@ def make_client() -> Any:
         import anthropic
     except ImportError as exc:
         raise SDKMissing(SDK_MISSING) from exc
-    return anthropic.Anthropic()
+    return anthropic.Anthropic(max_retries=0)  # ClaudeAgent._call retries, and reserves every try
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -205,6 +216,24 @@ def _error_type(exc: BaseException) -> str:
     return ""
 
 
+def _wait_s(exc: BaseException, tries: int) -> float:
+    """Seconds to wait after ``tries`` failed tries, as the SDK does: what the server asks for, else doubling."""
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is not None:
+        after = headers.get("retry-after")
+        for text, scale in ((headers.get("retry-after-ms"), 0.001), (after, 1.0)):
+            try:
+                asked = float(text) * scale
+            except (TypeError, ValueError):
+                continue
+            if asked > 0:
+                return min(asked, LONGEST_SLEEP_S)
+        date = email.utils.parsedate_tz(after) if after else None
+        if date is not None and (asked := email.utils.mktime_tz(date) - time.time()) > 0:
+            return min(asked, LONGEST_SLEEP_S)
+    return min(FIRST_WAIT_S * 2 ** (tries - 1), LONGEST_WAIT_S) * (1 - 0.25 * random.random())
+
+
 class ClaudeAgent:
     """A model agent for one episode (``protocol.Agent``). Never privileged: it gets no instance."""
 
@@ -275,7 +304,7 @@ class ClaudeAgent:
         try:
             return self._loop()
         except BaseException:
-            self._done = True  # an error ends the episode: a later act() never re-sends (no retry of our own)
+            self._done = True  # an error ends the episode: a later act() never re-sends (retries are _call's)
             raise
 
     def usage(self) -> Usage:
@@ -309,10 +338,44 @@ class ClaudeAgent:
         return self._last_input + self._new_bytes
 
     def _call(self) -> Any:
+        """One model call, tried up to ``TRIES`` times."""
+        tries = 0
+        while True:
+            try:
+                return self._try()
+            except BaseException as exc:
+                tries += 1
+                if tries < TRIES and self._again(exc):
+                    wait = _wait_s(exc, tries)
+                else:
+                    self._raise_api_error(exc)
+                    raise
+            _sleep(wait)
+
+    def _again(self, exc: BaseException) -> bool:
+        """Whether the SDK would try again after ``exc``."""
+        status_errors, conn_errors, _base = self._errors
+        if status_errors and isinstance(exc, status_errors):
+            headers = getattr(getattr(exc, "response", None), "headers", None)
+            told = headers.get("x-should-retry") if headers is not None else None
+            if told in ("true", "false"):
+                return told == "true"
+            code = getattr(exc, "status_code", None)
+            return isinstance(code, int) and (code in (408, 409, 429) or code >= 500)
+        return bool(conn_errors) and isinstance(exc, conn_errors)
+
+    def _unbilled(self, exc: BaseException) -> bool:
+        """The server answered with an error, or the SDK refused to build the request. Anything else (a timeout, a lost
+        connection, an unreadable answer, an interrupt) may have been billed."""
+        if self._errors[0] and isinstance(exc, self._errors[0]):
+            return True
+        return type(exc) in (TypeError, ValueError)  # not subclasses: a JSON error is about an answer
+
+    def _try(self) -> Any:
         estimate = self._input_estimate()
         reserved = self._ledger.reserve(self.model, estimate, self._max_tokens)  # BudgetStop propagates
-        call = Usage()  # zero unless the call returned
-        returned = False
+        call = Usage()  # zero unless the call was, or may have been, billed
+        billed = False
         try:
             try:
                 response = self._client.messages.create(
@@ -326,9 +389,9 @@ class ClaudeAgent:
                     cache_control={"type": "ephemeral"},
                 )
             except BaseException as exc:
-                self._raise_api_error(exc)
+                billed = not self._unbilled(exc)
                 raise
-            returned = True
+            billed = True
             u = _get(response, "usage")
             keys = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
             # readable only with both base counts (the cache counts may be absent): a partial usage could hide input
@@ -339,7 +402,7 @@ class ClaudeAgent:
                              cache_write_tokens=int(_get(u, "cache_creation_input_tokens") or 0),
                              cache_read_tokens=int(_get(u, "cache_read_input_tokens") or 0))
         finally:
-            if returned and not call.calls:  # billed, but its usage can't be read: book the worst case, not zero
+            if billed and not call.calls:  # its usage can't be known: book the worst case, not zero
                 # every input token at the cache-write price is the dearest case, so book the input as cache writes
                 call = Usage(calls=1, cache_write_tokens=estimate, output_tokens=self._max_tokens)
             settled = self._ledger.settle(reserved, self.model, call)
