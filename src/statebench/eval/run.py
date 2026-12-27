@@ -893,6 +893,9 @@ ARMS_NOTES = {
     feedback.FORCED_RECHECK_ARMS: "These rows are the forced-recheck experiment's arms, by final result; the last row "
                                   "mixes them and means nothing. The analysis is tools/recheck_analysis.py <run folder> "
                                   "(--pilot for the pilot).",
+    feedback.SPECIFIC_CHECK_ARMS: "These rows are the specific-check experiment's arms, by final result; the last row "
+                                  "mixes them and means nothing. The analysis is tools/specific_check_analysis.py "
+                                  "<run folder> (--pilot for the pilot).",
 }
 
 

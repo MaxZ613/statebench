@@ -81,7 +81,9 @@ def test_a_model_agent_never_receives_the_instance(monkeypatch):
 def test_model_spec_effort_ledger_and_price():
     assert agents.parse_spec("claude:claude-opus-5-5:high") == {"kind": "model", "model": "claude-opus-5-5",
                                                                 "effort": "high"}
-    for bad in ("claude:", "claude:m:x", "claude:m:high:extra", "gpt", ""):
+    assert agents.parse_spec("claude:claude-haiku-4-5-20251001:think10000")["effort"] == "think10000"
+    Prices.load().get("claude-haiku-4-5-20251001")  # it has a price, so it can run
+    for bad in ("claude:claude-haiku-4-5-20251001", "claude:m:think10000", "claude:", "claude:m:x", "claude:m:high:extra", "gpt", ""):
         with pytest.raises(agents.SpecError):
             agents.parse_spec(bad)
     with pytest.raises(ValueError, match="ledger"):

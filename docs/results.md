@@ -107,6 +107,37 @@ What it doesn't show:
 The message was reworded once, before the run. In a first pilot, 1 of 15 agents ran a command after a softer version; after the wording above, 11 of 11 did. Pilot episodes are not
 counted. One task and one small model: no claim beyond that.
 
+## Specific-check experiment
+Was the required check just too vague? The same task, 50 new seeds with 4 attempts for each message, 600 episodes. A wrong first submission gets one of three
+messages, none of which says that anything is wrong; a right one ends the episode. The design and its two tests were fixed before the run:
+[specific-check-design.md](research/specific-check-design.md).
+
+| Message after a wrong first submission ("One more step is required before the task ends: ...") | Wrong answers repaired | 95% interval |
+|---|---|---|
+| General: "run commands that check the final files from scratch against the task" | 0/62 | at most 4.7% (one-sided) |
+| Specific: "list every requirement in the task, its contract and its notes, and for each one run a command that would fail if the final files did not meet it" | 2/62 (3.2%) | 0 to 7.9% |
+| Named: "run a command that prints, in full, every non-empty line of the files in `logs/` and every record of `data/users.csv` that you did not load ..." | 26/68 (38.2%) | 27.7 to 48.6% |
+
+- **Saying how to check was not clearly better than only saying to check:** 3 points more (95% interval 0 to 8, exact permutation test, p = 1.0). A small benefit is
+  not ruled out: the run had an 81% chance to show a true rate of 15%, but only 12% to show 5%.
+- **Naming what to look at repaired more than the method:** 35 points more (23 to 46, p < 0.0001, corrected for two tests). It is also a hint, written knowing where the mistakes are.
+- **The method was mostly followed.** An AI reader that wasn't told the message or the result read 20 random attempts per message. It counted a median of 15 of 18 requirements tested after
+  "specific", 8.5 after "general" and 1.5 after "named". None of those 20 "specific" attempts was repaired. There was one reader, and what counts as a test needed judgement.
+- **Not planned in advance, from the commands in that sample (approximate):** about half of the 40 "general" and "specific" agents read the logs again, about 11 with their own loading code and 8 with new code. Most of
+  them only recounted the contract's control figure, which by design does not cover the lost lines, so it matches with the mistake still there. Two "general" agents recomputed the whole report with new code. Both
+  patterns again allowed no space inside a timestamp, so they dropped the same lines and agreed with the wrong answer.
+- **Seeing is not acting, again.** 42 "named" agents were still wrong at the end, 38 of them in their log data. At least 34 of those 38 had a well-formed line in the usual lost format on
+  screen (a text pattern, so approximate).
+
+What it doesn't show:
+- That a thorough check can't help. Few of these checks could have shown the missing lines.
+- What any of the messages costs or breaks when the work is right, because a right first submission ended the episode.
+- How "named" compares with being told "not correct". That message was not run here; its 78 of 91 comes from other seeds.
+
+**The delivery was changed once, before the run.** In a first pilot the messages were the output of the `submit` tool. All 7 "named" agents and 1 of 14 "specific" agents refused them, mostly saying that the
+request came from a tool and not from the user. The same words were then sent as the user's own text, and in a second pilot 16 of 16 agents ran a command after them. So "general" is not
+exactly the message of the forced-recheck experiment. Pilot episodes are not counted. One task and one small model: no claim beyond that.
+
 ## Why the data-loading task is hard
 Also from replays, after the fact. In 112 of the 128 wrong episodes of the visible-mistakes experiment, the lost rows were exactly the log lines with one unusual time format,
 `[05/Mar/2024:14:22:01 +0100]`. It is not that the format is unknown: on the plain task, 42 of 45 failing agents had such a line on

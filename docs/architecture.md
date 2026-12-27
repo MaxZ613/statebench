@@ -336,7 +336,9 @@ Package `statebench.eval` (host only). Shared types in `eval/protocol.py`: `Agen
   only when a model run starts (the client is injected, so tests need neither the SDK nor a key). Credentials only
   from the SDK's own lookup (environment or `ant auth login` profile), never an argument, a file or a log. Two
   client tools, `bash` (`{command}`) and `submit` (`{}`), strict schemas, `tool_choice` auto with parallel tool use
-  off. A fixed system prompt (no dates or ids), automatic prompt caching, effort from the spec (default `medium`),
+  off. A fixed system prompt (no dates or ids), automatic prompt caching, effort from the spec (default `medium`; a model in `protocol.BUDGET_MODELS`, now only Haiku 4.5, has no effort
+  levels and takes `think<tokens>` in its place: a fixed thinking budget, below `max_tokens`, with thinking between tool calls switched on),
+  a reply cut because the model's context is full ends the agent like a stop (its tool call is never run, the final state is graded),
   adaptive thinking left at the model's default, `max_tokens` 16,000. Every response's content is appended back
   unchanged. A reply with no tool call is the agent stopping; `max_tokens` is answered "continue" at most twice;
   a tool call in a reply cut at `max_tokens` is never run (it gets an error result); the third invalid tool input in
@@ -351,21 +353,23 @@ The one use so far was a trial on third-party tasks (`docs/results.md`); its run
 inside a clean container that held the agent's changed files. That is weaker than a statebench grader (code the agent wrote can run beside the tests), so such
 tasks are never registered, gated or exported. The runs carry `not_for_training` in `config.json` and in every line; the SFT export refuses them.
 
-### Feedback arms (the feedback, double-check, visible-mistakes and forced-recheck experiments)
+### Feedback arms (the feedback, double-check, visible-mistakes, forced-recheck and specific-check experiments)
 Designs and reasons: `docs/research/feedback-experiment-design.md`, `double-check-experiment-design.md`,
-`visible-experiment-design.md` and `recheck-experiment-design.md`. One task played in different ways, on the dev split only.
-- **Names** (`eval/feedback.py`), in four sets: `FEEDBACK_ARMS` `sqlite_etl_hard@verdict`, `@neutral`, `@forms`,
+`visible-experiment-design.md`, `recheck-experiment-design.md` and `specific-check-design.md`. One task played in different ways, on the dev split only.
+- **Names** (`eval/feedback.py`), in five sets: `FEEDBACK_ARMS` `sqlite_etl_hard@verdict`, `@neutral`, `@forms`,
   `DOUBLE_CHECK_ARMS` `@received`, `@check`, `@wrong`, `VISIBLE_ARMS` `@today`, `@recheck`, `@rejects`,
-  `@no_figure`, and `FORCED_RECHECK_ARMS` `@scratch`, `@wrong_only`. The arm name is the task name in the episode key, the
+  `@no_figure`, `FORCED_RECHECK_ARMS` `@scratch`, `@wrong_only`, and `SPECIFIC_CHECK_ARMS` `@general`, `@specific`,
+  `@named`. The last two sets together are `STATE_RECORD`: they are played and recorded alike and differ only in their
+  messages and how these are delivered (below). The arm name is the task name in the episode key, the
   trajectory's file name, the summary and resume. `feedback.split_name` is the only place that reads it; the registry,
   `Env` and the container get `sqlite_etl_hard`. An arm never appears in a prompt, a request or a container. A run
-  holds arms of one set only (one arm alone is allowed) or plain tasks only; arms are refused in a noise check.
-- **Second-chance arms: `verdict`, `neutral`, the double-check and the forced-recheck arms** (`eval/feedback_env.py`, `FeedbackEnv`, a subclass of
+  holds arms of one set only (any of them, one alone too) or plain tasks only; arms are refused in a noise check.
+- **Second-chance arms: `verdict`, `neutral`, the double-check and the `STATE_RECORD` arms** (`eval/feedback_env.py`, `FeedbackEnv`, a subclass of
   `Env` that plays every arm): the first
   submit is exported and graded by the normal path with the agent container kept
   (`grade_in_container(close_runner=False)`), while the episode's clock is paused; `agent_s` leaves that time out too.
   It costs one step. The agent gets the arm's fixed message (`feedback_env.MESSAGES`, one per arm) and goes on,
-  whatever the grade, except: with reward 1.0 `verdict` and the forced-recheck arms (`ENDS_WHEN_RIGHT`) end there, as
+  whatever the grade, except: with reward 1.0 `verdict` and the `STATE_RECORD` arms (`ENDS_WHEN_RIGHT`) end there, as
   `submit` (`stopped` without the tool), also on the last step; a dead container or the last step
   ends the episode as that limit, with no message. The second submit ends it. The final grade is a new export and a
   new grading. An agent that stops without submitting counts as submitting (step action `{"tool": "stop"}`, end
@@ -384,19 +388,24 @@ Designs and reasons: `docs/research/feedback-experiment-design.md`, `double-chec
   `message`; `act()` then gets it although the last `act()` returned `None`. The Claude agent sends it as a user
   message. A `submit` observation with a text is sent as that submit's tool result, the text alone. Requests of plain
   tasks don't change.
+- **`Observation.user_text`** (optional): what the user says beside a step's result. `to_dict()`, and so the trajectory's
+  step, has the key only when there is any. The Claude agent sends it as one `text` block after all tool results of the same
+  user turn; other agents ignore it. Only `SPECIFIC_CHECK_ARMS` use it: the `submit` result is `TOOL_PART`,
+  "Submission received.", and `user_text` is the rest of the arm's message (`feedback.split_message`). An agent that stopped
+  without the tool gets the whole message as a user message, as in the other arms.
 - **Grader failures:** an exception or a `grader_error` result, at either grade and in every arm, makes the episode a
   `harness_error` (unscored). `--retry-unscored` runs an unscored arm episode again once, not more.
 - **Records:** the line gets `arm` and, for the second-chance arms, `first`: `{reward, failed_checks, violations, how
   (submit or stop), step, at_s, grade_s}`, or null when the episode ended before a first submit. The trajectory's
   `env.feedback` has the full first grade. The other line fields are about the final state.
-- **Records of the double-check and forced-recheck arms (`MESSAGE_RECORD`):** the line gets `double_check`: `{message_sent, commands_after,
+- **Records of the double-check and `STATE_RECORD` arms (`MESSAGE_RECORD`):** the line gets `double_check`: `{message_sent, commands_after,
   first_cost_usd, first_archive_sha256, final_archive_sha256}` (null if the episode never started).
   `commands_after`: commands run after the message, not the submit or stop, nor one the environment refused; null
   without a message. `first_cost_usd`: the agent's cost up to and including the call that made the first submit. The
   hashes are of the exported archive's bytes at each grade (`ExportInfo.sha256`, taken on the host in memory, never
   unpacked); null when that grade had no archive (`last_export` is null after a failed export, never the one before).
   Equal means nothing was touched; different only that something was. Host side only, like the grades.
-- **The forced-recheck arms add** to `double_check`: `state` and `first_files_sha256`, `final_files_sha256`. `state` is
+- **The `STATE_RECORD` arms add** to `double_check`: `state` and `first_files_sha256`, `final_files_sha256`. `state` is
   `right_at_first` (ended by design, no message), `message_sent` (wrong at first) or `no_message` (ended before the message
   for another reason; `first` is then null, or a wrong first submit at a limit). The file hashes are
   `{"events.db": h, "answer.tsv": h}` at each grade: the sha256 of the file's content, `absent`, or null when that can't be
@@ -408,7 +417,9 @@ Designs and reasons: `docs/research/feedback-experiment-design.md`, `double-chec
   `config.json` gets `feedback_arms`: `{version, texts_sha256, order_seed}`, part of the run's identity, so resume
   refuses changed texts. Each set has its own version and hash: `ARMS_VERSION` (`feedback-1`), `DOUBLE_CHECK_VERSION`
   (`double-check-1`), `VISIBLE_VERSION` (`visible-1`; its hash also covers `FIGURE_SECTION` and the file's name),
-  `FORCED_RECHECK_VERSION` (`recheck-2`); any
+  `FORCED_RECHECK_VERSION` (`recheck-2`), `SPECIFIC_CHECK_VERSION` (`specific-2`; its hash covers each message in its
+  two parts; in `specific-1` the whole message was the submit's result; `general` reuses the text of
+  `scratch`, so an edit to that text needs a new version of both sets); any
   change to a text or to what an arm does bumps its set's version. Plain runs keep their order
   and keys.
 - **Dry run:** prompts are measured on dev seed 0 (all prompts of the task have one length), so it generates none of the
@@ -418,12 +429,22 @@ Designs and reasons: `docs/research/feedback-experiment-design.md`, `double-chec
   `config.json`. On the command line: `--seed-list N,N,...`.
 - **Readers:** the SFT export skips arms (`feedback_arm`); the advantage report groups each arm on its own; a
   summary's overall row mixes the arms and says so. The analyses are `tools/feedback_analysis.py <run folder>`,
-  `tools/double_check_analysis.py <run folder>`, `tools/visible_analysis.py <run folder>` and
-  `tools/recheck_analysis.py <run folder>`; each refuses the others' runs and says when a folder is not the designed run.
+  `tools/double_check_analysis.py <run folder>`, `tools/visible_analysis.py <run folder>`,
+  `tools/recheck_analysis.py <run folder>` and `tools/specific_check_analysis.py <run folder>`; each refuses the others' runs and says when a folder is not the designed run.
   The visible one also reads the trajectories (commands and outputs, cut to 8,000 characters as the model saw them) and
-  refuses a folder where a scored episode's is missing or not that of its last line.
+  refuses a folder where a scored episode's is missing or not that of its last line; the specific-check one does so for
+  the episodes that got a message.
   `tools/recheck_analysis.py --pilot <run folder> [...]` reads `@scratch`-only folders and never a final result. The run's
   own output and `summary.md` do show final results, the pilot's too.
+  `tools/specific_check_analysis.py --pilot <pilot folder> [<top-up folder>]` reads a `@specific` and `@named` folder, and
+  at most one top-up folder, of `@specific` only, and never a final result either. Only `@specific` decides; `@named` is
+  reported. Its `--sample <run folder> <new folder>`
+  writes, for 20 wrong first submits per arm, the commands and outputs after the message and the agent's visible text
+  between them to `for-the-reader/`, numbered in shuffled order, and which is which to `KEY-not-for-the-reader.json`
+  beside it. The reader gets a copy of the first folder only, outside the repo. Thinking and the whole reply that submits
+  again or stops are not in it, so the reader's `list_visible` = `no` doesn't mean that no list was made. Any 6 or more
+  words in a row of an arm's message are replaced by `[left out]`.
+  Trajectory text is copied out as text, never run. `--pilot` refuses a folder of another version of the messages.
 
 ### Export (Stage 6)
 Trainer formats are exported by `python -m statebench.export <format>` (package `statebench.export`, host only;

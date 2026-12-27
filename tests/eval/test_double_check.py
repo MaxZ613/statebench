@@ -57,7 +57,7 @@ def test_check_and_wrong_are_received_plus_one_sentence():
 
 def test_every_second_chance_arm_has_its_own_message():
     assert set(feedback_env.MESSAGES) == set(feedback.SECOND_CHANCE) and feedback.FORMS not in feedback_env.MESSAGES
-    assert len(set(feedback_env.MESSAGES.values())) == 6  # wrong_only has the text of wrong
+    assert len(set(feedback_env.MESSAGES.values())) == 8  # wrong_only has the text of wrong, general of scratch
 
 
 def test_each_set_is_pinned_to_its_version():

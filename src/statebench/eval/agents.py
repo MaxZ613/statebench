@@ -4,6 +4,7 @@
     build("random", instance=inst, attempt=2)
     build("claude:claude-opus-5-5", ledger=ledger, prices=prices)            # a model agent: never the instance
     build("claude:claude-opus-5-5:high", ledger=ledger, prices=prices)       # effort from the spec (default medium)
+    build("claude:claude-haiku-4-5-20251001:think10000", ...)                # no effort levels: a thinking budget
 
 - **Scripted agents are privileged** (``privileged = True``): their builder needs the instance. ``oracle`` replays
   ``task.oracle(instance)`` and submits; ``null`` stops at once; ``random`` runs a seeded list of harmless read-only
@@ -22,11 +23,10 @@ from typing import Any
 
 from statebench.core import registry
 from statebench.core.types import Limits, TaskInstance
-from statebench.eval.protocol import Usage
+from statebench.eval.protocol import Usage, thinking_budget
 
 SCRIPTED = ("oracle", "null", "random")
 MODEL_PREFIX = "claude:"
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORT = "medium"
 RANDOM_MAX_STEPS = 8
 _RANDOM_BASE = ("ls", "ls -la", "pwd", "ls -R | head -n 50", "git --no-optional-locks status", "sqlite3 -version",
@@ -49,8 +49,10 @@ def parse_spec(spec: str) -> dict[str, Any]:
         if len(parts) > 2 or not parts[0]:
             raise SpecError(f"a model agent is claude:<model id>[:<effort>], got {spec!r}")
         effort = parts[1] if len(parts) == 2 else DEFAULT_EFFORT
-        if effort not in EFFORTS:
-            raise SpecError(f"unknown effort {effort!r}; use one of {', '.join(EFFORTS)}")
+        try:
+            thinking_budget(parts[0], effort)
+        except ValueError as exc:
+            raise SpecError(str(exc)) from None
         return {"kind": "model", "model": parts[0], "effort": effort}
     raise SpecError(f"unknown agent {spec!r}; use {', '.join(SCRIPTED)} or claude:<model id>")
 

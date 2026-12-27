@@ -136,6 +136,31 @@ def test_every_effort_level_accepted(effort):
     assert client.calls[0]["output_config"] == {"effort": effort}
 
 
+HAIKU_45 = "claude-haiku-4-5-20251001"
+
+
+def test_a_model_without_effort_levels_gets_a_thinking_budget_on_every_call():
+    client = FakeClient([response([thinking(), bash("b", "ls")], "tool_use"), response([text("ok")], "end_turn")])
+    agent = ClaudeAgent(HAIKU_45, ledger=FakeLedger(), client=client, effort="think10000")
+    agent.start("Fix it.", LIMITS)
+    agent.act(None)
+    agent.act({"exit_code": 0, "stdout": "x", "stderr": "", "timed_out": False})
+    assert len(client.calls) == 2
+    for kw in client.calls:
+        assert "output_config" not in kw  # the API refuses an effort for this model
+        assert kw["thinking"] == {"type": "enabled", "budget_tokens": 10000}
+        assert kw["extra_headers"] == {"anthropic-beta": "interleaved-thinking-2025-05-14"}
+    assert client.calls[1]["messages"][1]["content"][0] == thinking()  # sent back unchanged
+
+
+@pytest.mark.parametrize("model, effort", [
+    (HAIKU_45, "medium"), (HAIKU_45, None), (HAIKU_45, "think"), (HAIKU_45, "think1023"), (HAIKU_45, "think-5000"),
+    (HAIKU_45, "think05000"), (HAIKU_45, "think16000"), (HAIKU_45, "10000"), (MODEL, "think10000")])
+def test_effort_and_thinking_budget_are_never_mixed_up(model, effort):
+    with pytest.raises(ValueError):
+        ClaudeAgent(model, ledger=FakeLedger(), client=FakeClient([]), effort=effort, max_tokens=16000)
+
+
 @pytest.mark.parametrize("kw", [{"effort": "meduim"}, {"effort": "HIGH"}, {"effort": None}, {"obs_cap_chars": 255},
                                 {"obs_cap_chars": True}, {"max_tokens": 0}, {"max_tokens": 1.5}, {"model": ""}])
 def test_constructor_rejects_bad_settings(kw):
@@ -234,6 +259,13 @@ def test_max_tokens_tool_call_is_never_run(cut_call):
     sent = client.calls[1]["messages"][-1]["content"]
     assert sent == [{"type": "tool_result", "tool_use_id": "t1", "content": CUT_TOOL_TEXT, "is_error": True},
                     {"type": "text", "text": CONTINUE_TEXT}]
+
+
+@pytest.mark.parametrize("content", [[bash("b", "rm -rf x")], [text("so I")], []])
+def test_a_full_context_stops_the_agent_and_never_runs_its_cut_call(content):
+    agent, client, _ = make([response(content, "model_context_window_exceeded")])
+    assert agent.act(None) is None
+    assert len(client.calls) == 1
 
 
 def test_max_tokens_tool_call_cut_three_times_stops():

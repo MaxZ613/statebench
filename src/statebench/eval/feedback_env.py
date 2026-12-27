@@ -1,10 +1,10 @@
-"""``FeedbackEnv``: ``Env`` for the arms of the four experiments in ``eval.feedback``. Host only.
+"""``FeedbackEnv``: ``Env`` for the arms of the five experiments in ``eval.feedback``. Host only.
 
 The second-chance arms grade the first submit silently: the workspace is exported and graded by the same path as the
 final grade, but the agent's container stays. An agent that stops without submitting counts as submitting. All of them
 do the same work, off the episode's clock; the submit costs one step. The result is kept in ``trajectory()``
 (``feedback``), never in an observation: the agent only gets the arm's fixed message, or nothing when the episode ends.
-``verdict`` and the forced-recheck arms end on a right first submit (``feedback.ENDS_WHEN_RIGHT``).
+``verdict``, the forced-recheck and the specific-check arms end on a right first submit (``feedback.ENDS_WHEN_RIGHT``).
 
 The other arms end at their first submit, on the plain task's path. ``no_figure`` changes one file of the instance
 before anything uses it, so the changed file is both what the workspace gets and what the grader protects.
@@ -28,7 +28,7 @@ from statebench.env import (END_CONTAINER_DEAD, END_MAX_STEPS, END_STOPPED, END_
                             Observation)
 from statebench.eval import feedback
 
-# What each second-chance arm's agent is told after its first submit.
+# What each second-chance arm's agent is told after its first submit (``feedback.split_message``: in which parts).
 MESSAGES = {
     feedback.VERDICT: feedback.VERDICT_TEXT,
     feedback.NEUTRAL: feedback.NEUTRAL_TEXT,
@@ -37,9 +37,12 @@ MESSAGES = {
     feedback.WRONG: feedback.WRONG_TEXT,
     feedback.SCRATCH: feedback.SCRATCH_TEXT,
     feedback.WRONG_ONLY: feedback.WRONG_ONLY_TEXT,
+    feedback.GENERAL: feedback.GENERAL_TEXT,
+    feedback.SPECIFIC: feedback.SPECIFIC_TEXT,
+    feedback.NAMED: feedback.NAMED_TEXT,
 }
 
-# The state of a forced-recheck episode: right at its first submit (ended there by design); wrong there, and the message
+# The state of a forced-recheck or specific-check episode: right at its first submit (ended there by design); wrong there, and the message
 # sent; ended before the message for any other reason.
 RIGHT_AT_FIRST, MESSAGE_SENT, NO_MESSAGE = "right_at_first", "message_sent", "no_message"
 
@@ -102,7 +105,7 @@ class FeedbackEnv(Env):
         self._first: dict[str, Any] | None = None
         self._message_sent = False
         self._archives: list[str | None] = []  # sha256 of the workspace archive at each grade that worked
-        self._files: list[dict[str, str | None] | None] = []  # beside each: its result files (forced-recheck arms)
+        self._files: list[dict[str, str | None] | None] = []  # beside each: its result files (``STATE_RECORD`` arms)
 
     def reset(self, seed: int) -> Observation:
         self._forget()
@@ -117,7 +120,7 @@ class FeedbackEnv(Env):
 
     def _grade_workspace(self, runner: Any, instance: TaskInstance, *, keep: bool = False) -> GradeResult:
         exported: list[bytes] = []
-        if self.arm in feedback.FORCED_RECHECK_ARMS:
+        if self.arm in feedback.STATE_RECORD:
             export = runner.export_tar
 
             def keeping(*args: Any, **kw: Any) -> bytes:
@@ -128,7 +131,7 @@ class FeedbackEnv(Env):
         try:
             result = super()._grade_workspace(runner, instance, keep=keep)
         finally:
-            if self.arm in feedback.FORCED_RECHECK_ARMS:
+            if self.arm in feedback.STATE_RECORD:
                 del runner.export_tar
         if any(v.name == GRADER_ERROR for v in result.violations):
             raise GraderFailed(GRADER_ERROR)
@@ -167,8 +170,10 @@ class FeedbackEnv(Env):
         elif len(ep.steps) + 1 >= ep.instance.limits.max_steps:
             end = END_MAX_STEPS
         self._message_sent = end is None
-        text = MESSAGES[self.arm] if self._message_sent else ""
-        obs = Observation("submit" if how == "submit" else "message", text=text)
+        text, user_text = MESSAGES[self.arm] if self._message_sent else "", ""
+        if text and how == "submit":  # after a stop there is no call to answer: the user says all of it
+            text, user_text = feedback.split_message(self.arm, text)
+        obs = Observation("submit" if how == "submit" else "message", text=text, user_text=user_text)
         self._record(ep, {"tool": how}, obs, start)
         self._first = {"how": how, "step": len(ep.steps), "at_s": round(start - ep.started, 6),
                        "grade_s": round(self.silent_grade_s, 6), "grade": result.to_dict()}
@@ -184,8 +189,8 @@ class FeedbackEnv(Env):
         return traj
 
     def _double_check(self, steps: list[dict[str, Any]]) -> dict[str, Any]:
-        """What the double-check and forced-recheck analyses need besides the grades. A hash is null when that grade had
-        no archive."""
+        """What the analyses of the ``MESSAGE_RECORD`` arms need besides the grades. A hash is null when that grade
+        had no archive."""
         def at_each_grade(kept: list[Any]) -> tuple[Any, Any]:
             # a grade that failed left no entry, so a second entry is always the final grade's; an episode that ended
             # before a first submit has the final one only
@@ -196,7 +201,7 @@ class FeedbackEnv(Env):
         ran = sum(map(ran_command, steps[self._first["step"]:])) if self._message_sent else None
         out = {"message_sent": self._message_sent, "commands_after": ran, "first_archive_sha256": first,
                "final_archive_sha256": final}
-        if self.arm in feedback.FORCED_RECHECK_ARMS:
+        if self.arm in feedback.STATE_RECORD:
             right = self._first is not None and self._first["grade"]["reward"] == 1.0
             out["state"] = RIGHT_AT_FIRST if right else MESSAGE_SENT if self._message_sent else NO_MESSAGE
             out["first_files_sha256"], out["final_files_sha256"] = at_each_grade(self._files)

@@ -68,7 +68,8 @@ class EpisodeOver(EnvError):
 @dataclass(frozen=True)
 class Observation:
     """What the agent sees after ``reset`` (``kind="prompt"``, the task text in ``text``) or a step (``"bash"``:
-    exit code, output, ``timed_out``; ``"submit"``: nothing)."""
+    exit code, output, ``timed_out``; ``"submit"``: nothing). ``user_text``: what the user says beside that result, as
+    the user's own words and not as tool output; it is recorded only when there is any."""
 
     kind: str
     text: str = ""
@@ -77,10 +78,12 @@ class Observation:
     stderr: str = ""
     timed_out: bool = False
     truncated: bool = False
+    user_text: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "text": self.text, "exit_code": self.exit_code, "stdout": self.stdout,
-                "stderr": self.stderr, "timed_out": self.timed_out, "truncated": self.truncated}
+                "stderr": self.stderr, "timed_out": self.timed_out, "truncated": self.truncated,
+                **({"user_text": self.user_text} if self.user_text else {})}
 
     @classmethod
     def from_command(cls, res: CommandResult) -> Observation:

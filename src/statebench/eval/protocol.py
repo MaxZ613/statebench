@@ -82,3 +82,25 @@ class Ledger(Protocol):
 
     def settle(self, reserved: float, model: str, usage: Usage) -> float:
         """Release a reservation and record the call's real cost (``usage`` holds that one call). Returns the cost."""
+
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Models without an effort setting: they think up to a token budget named in the request instead. In a spec and in
+# every record the budget takes the effort's place, as ``think<tokens>``.
+BUDGET_MODELS = ("claude-haiku-4-5-20251001",)
+MIN_THINKING_TOKENS = 1024  # the API's own floor
+
+
+def thinking_budget(model: str, effort: str) -> int | None:
+    """The thinking budget that ``effort`` (``think10000``) names for a budget model, None for a model with effort
+    levels. ``ValueError`` when the two don't go together."""
+    if model not in BUDGET_MODELS:
+        if effort not in EFFORTS:
+            raise ValueError(f"unknown effort {effort!r}; use one of {', '.join(EFFORTS)}")
+        return None
+    digits = effort.removeprefix("think") if isinstance(effort, str) else effort
+    if digits == effort or not (digits.isascii() and digits.isdigit()) or digits.startswith("0") or len(digits) > 6:
+        raise ValueError(f"{model} has no effort levels, got {effort!r}; use think<tokens>, such as think10000")
+    if int(digits) < MIN_THINKING_TOKENS:
+        raise ValueError(f"a thinking budget is at least {MIN_THINKING_TOKENS} tokens, got {digits}")
+    return int(digits)

@@ -25,7 +25,7 @@ from fractions import Fraction
 from typing import Any
 
 from statebench.core.types import Limits
-from statebench.eval.protocol import AgentError, Ledger, Usage
+from statebench.eval.protocol import AgentError, Ledger, Usage, thinking_budget
 
 SYSTEM = (
     "You are working in a Linux sandbox. Run shell commands with the bash tool, one call at a time; each call returns "
@@ -56,7 +56,7 @@ TOOLS: list[dict[str, Any]] = [
 CONTINUE_TEXT = "Your reply was cut off; continue."
 NOT_RUN_TEXT = "not run: one tool call at a time"
 CUT_TOOL_TEXT = "not run: your reply was cut off at the output limit; send a shorter command"
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+INTERLEAVED = {"anthropic-beta": "interleaved-thinking-2025-05-14"}  # a budget model thinks between tool calls too
 MIN_OBS_CAP = 256  # room for the header lines and two cut markers
 # The API adds its own tool-use system prompt when `tools` is set: a few hundred tokens, not visible to us. 1,000 is a
 # safe ceiling for it with two small tools (the reserve is released on settle, so over-reserving costs only headroom).
@@ -247,13 +247,16 @@ class ClaudeAgent:
             raise ValueError("max_tokens must be a positive integer")
         if not isinstance(obs_cap_chars, int) or isinstance(obs_cap_chars, bool) or obs_cap_chars < MIN_OBS_CAP:
             raise ValueError(f"obs_cap_chars must be an integer of at least {MIN_OBS_CAP}")
-        if effort not in EFFORTS:
-            raise ValueError(f"effort must be one of {', '.join(EFFORTS)}")
+        budget = thinking_budget(model, effort)  # ValueError when the model doesn't take this effort
+        if budget is not None and budget >= max_tokens:
+            raise ValueError(f"the thinking budget must be below max_tokens ({max_tokens}), got {budget}")
         self.name = model
         self.model = model
         self._ledger = ledger
         self._client = client
-        self._effort = effort
+        self._thinking: dict[str, Any] = (
+            {"output_config": {"effort": effort}} if budget is None
+            else {"thinking": {"type": "enabled", "budget_tokens": budget}, "extra_headers": INTERLEAVED})
         self._max_tokens = max_tokens
         self._obs_cap = obs_cap_chars
         self._messages: list[dict[str, Any]] = []  # what the API gets (response content as returned)
@@ -294,6 +297,8 @@ class ClaudeAgent:
                     else format_observation(observation, self._obs_cap))
             results = [_tool_result(run_id, text)]
             results += [_tool_result(i, NOT_RUN_TEXT, error=True) for i in not_run]
+            if observation.get("user_text"):  # the user speaks in the same turn, after every result
+                results.append({"type": "text", "text": observation["user_text"]})
             self._append("user", results)
         elif observation is not None:
             raise ValueError("no tool call is pending: the first act() takes None")
@@ -385,8 +390,8 @@ class ClaudeAgent:
                     tools=TOOLS,
                     messages=list(self._messages),
                     tool_choice={"type": "auto", "disable_parallel_tool_use": True},
-                    output_config={"effort": self._effort},
                     cache_control={"type": "ephemeral"},
+                    **self._thinking,
                 )
             except BaseException as exc:
                 billed = not self._unbilled(exc)
@@ -466,6 +471,8 @@ class ClaudeAgent:
                     raise AgentError("bad_response", "pause_turn without end")
                 continue
             pauses = 0
+            if stop == "model_context_window_exceeded":  # cut like max_tokens, but there is no room left to go on
+                return self._stop([_get(b, "id") for b in calls])
             if stop == "max_tokens":  # a tool call in a cut reply is likely cut itself (still valid JSON): never run
                 cuts += 1
                 if cuts > MAX_CUTS:

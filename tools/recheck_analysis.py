@@ -17,6 +17,8 @@ pilot rule applies. It never reads a final result: ``Pilot`` has no field for on
   (``double_check_analysis.exact_test``), at 5%.
 - **Intervals:** 95% percentile bootstrap over seeds (``feedback_analysis.estimates``). A rate of 0% or 100% gets a
   one-sided 95% bound instead, treating episodes as independent.
+
+``tools/specific_check_analysis.py`` uses the functions that take ``arms`` or ``rates`` for its own arms.
 """
 
 from __future__ import annotations
@@ -94,10 +96,10 @@ def read(line: dict[str, Any]) -> Episode:
 
 
 # -- the test and the estimates ---------------------------------------------------------------------------------------
-def counts(seed: Seed) -> dict[str, int]:
+def counts(seed: Seed, arms: tuple[str, ...] = ARMS) -> dict[str, int]:
     """One seed's sums; every estimate is made of these, summed over seeds."""
     c: dict[str, int] = {}
-    for a in ARMS:
+    for a in arms:
         told = [e for e in seed[a] if e.state == MESSAGE_SENT]
         c[f"reached {a}"] = sum(e.reached for e in seed[a])
         c[f"right {a}"] = sum(e.state == RIGHT_AT_FIRST for e in seed[a])
@@ -109,26 +111,38 @@ def counts(seed: Seed) -> dict[str, int]:
     return c
 
 
-# rate -> (the key counted, the key it is a share of), for ``double_check_analysis.show_rate``
-RATES = {**{f"repair {a}": (f"repaired {a}", f"sent {a}") for a in ARMS},
-         **{f"ran {a}": (f"ran {a}", f"sent {a}") for a in ARMS},
-         **{f"first {a}": (f"right {a}", f"reached {a}") for a in ARMS}}
+def rates_of(arms: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    """rate -> (the key counted, the key it is a share of), for ``double_check_analysis.show_rate``."""
+    return {**{f"repair {a}": (f"repaired {a}", f"sent {a}") for a in arms},
+            **{f"ran {a}": (f"ran {a}", f"sent {a}") for a in arms},
+            **{f"first {a}": (f"right {a}", f"reached {a}") for a in arms}}
+
+
+RATES = rates_of(ARMS)
 GAP = "repair W-S"
 GAPS = {GAP: (f"repair {W}", f"repair {S}")}
 
 
-def _rate(name: str) -> Callable[[dict[str, int]], float | None]:
-    top, bottom = RATES[name]
+def _rate(top: str, bottom: str) -> Callable[[dict[str, int]], float | None]:
     return lambda c: c[top] / c[bottom] if c[bottom] else None
 
 
-def _gap(c: dict[str, int]) -> float | None:
+def _gap(a: str, b: str) -> Callable[[dict[str, int]], float | None]:
     """One division of whole numbers, so that a difference of exactly 0 or 15 points is exactly that."""
-    n, m = c[f"sent {W}"], c[f"sent {S}"]
-    return (c[f"repaired {W}"] * m - c[f"repaired {S}"] * n) / (n * m) if n and m else None
+    def gap(c: dict[str, int]) -> float | None:
+        n, m = c[f"sent {a}"], c[f"sent {b}"]
+        return (c[f"repaired {a}"] * m - c[f"repaired {b}"] * n) / (n * m) if n and m else None
+
+    return gap
 
 
-ESTIMATES = {**{name: _rate(name) for name in RATES}, GAP: _gap}
+def estimates_of(rates: dict[str, tuple[str, str]],
+                 pairs: dict[str, tuple[str, str]]) -> dict[str, Callable[[dict[str, int]], float | None]]:
+    """Every rate, and the difference in repair rate for each pair of arms."""
+    return {**{name: _rate(*keys) for name, keys in rates.items()}, **{name: _gap(*pair) for name, pair in pairs.items()}}
+
+
+ESTIMATES = estimates_of(RATES, {GAP: (W, S)})
 
 
 def results(kept: dict[int, Seed]) -> dict[str, Any]:
@@ -140,9 +154,9 @@ def results(kept: dict[int, Seed]) -> dict[str, Any]:
             "totals": {k: sum(c[k] for c in per_seed) for k in per_seed[0]}}
 
 
-def interval(r: dict[str, Any], name: str) -> tuple[float, float] | None:
+def interval(r: dict[str, Any], name: str, rates: dict[str, tuple[str, str]] = RATES) -> tuple[float, float] | None:
     """A rate's interval as it is printed: the one-sided bound for 0% or 100%, else the bootstrap's."""
-    top, bottom = RATES[name]
+    top, bottom = rates[name]
     k, n = r["totals"][top], r["totals"][bottom]
     bound = da.one_sided_bound(k, n)
     if bound is None:
@@ -206,9 +220,11 @@ def _described(lines: list[dict[str, Any]]) -> dict[str, Any]:
     return {"commands": _mean([e.commands for _ln, e in told]), "cost": _mean(costs), "no_cost": len(told) - len(costs)}
 
 
-def analyse(config: dict[str, Any], recorded: list[dict[str, Any]]) -> dict[str, Any]:
+def analyse(config: dict[str, Any], recorded: list[dict[str, Any]], arms: tuple[str, ...] = ARMS,
+            design: dict[str, Any] = DESIGN,
+            results: Callable[[dict[int, Seed]], dict[str, Any]] = results) -> dict[str, Any]:
     lines = latest_lines(recorded)
-    kept, left = fa.complete_seeds(config, lines, ARMS, read)
+    kept, left = fa.complete_seeds(config, lines, arms, read)
     used = [ln for ln in lines if ln["seed"] in kept]
     told = [ln for ln in used if record(ln)["state"] == MESSAGE_SENT]
     scored = Counter((ln["seed"], ln["arm"], ln["attempt"]) for ln in recorded if ln["scored"])
@@ -219,7 +235,7 @@ def analyse(config: dict[str, Any], recorded: list[dict[str, Any]]) -> dict[str,
         return sorted((ln["seed"], ln["arm"], ln["attempt"]) for ln in some)
 
     out: dict[str, Any] = {
-        "seeds": sorted(kept), "left_out": left, "off_design": da.off_design(config, DESIGN),
+        "seeds": sorted(kept), "left_out": left, "off_design": da.off_design(config, design),
         "episodes_left_out": sum(ln["seed"] not in kept for ln in lines),
         # every recorded unscored episode, also those a retry replaced; then those still unscored
         "unscored": Counter(ln["arm"] for ln in recorded if not ln["scored"]),
@@ -238,9 +254,9 @@ def analyse(config: dict[str, Any], recorded: list[dict[str, Any]]) -> dict[str,
     }
     if kept:
         out |= results(kept)
-        out["described"] = {a: _described([ln for ln in used if ln["arm"] == a]) for a in ARMS}
+        out["described"] = {a: _described([ln for ln in used if ln["arm"] == a]) for a in arms}
         errors = da.first_model_errors(recorded)
-        more = fa.complete_seeds(config, [errors.get(_key(ln), ln) for ln in lines], ARMS, read)[0]
+        more = fa.complete_seeds(config, [errors.get(_key(ln), ln) for ln in lines], arms, read)[0]
         out["model_errors"] = Counter(ln["arm"] for ln in errors.values())
         out["sensitivity"] = results(more) if more != kept else None
         out["sensitivity_seeds"] = len(more)
@@ -255,9 +271,18 @@ def _test_line(r: dict[str, Any]) -> str:
             f"seeds, exact p {da._p(t.p)}: {'clear' if t.p <= fa.ALPHA else 'not clear'}.{note}")
 
 
-def render(config: dict[str, Any], r: dict[str, Any]) -> str:
+def per_arm(d: dict[str, int], arms: tuple[str, ...]) -> str:
+    return ", ".join(f"{a} {d.get(a, 0)}" for a in arms)
+
+
+def show_rates(r: dict[str, Any], what: str, arms: tuple[str, ...], rates: dict[str, tuple[str, str]]) -> list[str]:
+    return [f"- {a}: {da.show_rate(r, f'{what} {a}', rates)}" for a in arms]
+
+
+def render_head(title: str, config: dict[str, Any], r: dict[str, Any]) -> list[str]:
+    """What was run, and what is left out."""
     version = (config.get("feedback_arms") or {}).get("version")
-    out = [f"# Forced-recheck experiment: {config.get('run_id')}", "",
+    out = [f"# {title}: {config.get('run_id')}", "",
            f"Agent {config['agent']}, effort {config.get('effort')}, arms {version}, {len(r['seeds'])} of "
            f"{config['seeds']} seeds analysed x {config['attempts']} attempt(s) per arm."]
     if r["off_design"]:
@@ -268,68 +293,86 @@ def render(config: dict[str, Any], r: dict[str, Any]) -> str:
         out += [f"- seed {s}: {why}" for s, why in r["left_out"].items()]
     else:
         out.append("Left out: nothing.")
+    return out
 
-    def per_arm(d: dict[str, int]) -> str:
-        return ", ".join(f"{a} {d.get(a, 0)}" for a in ARMS)
 
-    checks = ["", "## Checks",
-              f"- Unscored episodes: {per_arm(r['unscored'])}; still unscored after retries: "
-              f"{per_arm(r['still_unscored'])}",
-              f"- Episodes scored more than once (must be none): {r['scored_again'] or 'none'}",
-              f"- Episodes retried more than once (must be none): {r['retried_twice'] or 'none'}"]
-    if not r["seeds"]:
-        return "\n".join([*out, "", "No complete seed: nothing to analyse.", *checks]) + "\n"
+def render_checks(r: dict[str, Any], arms: tuple[str, ...]) -> list[str]:
+    """The checks that need no complete seed."""
+    return ["", "## Checks",
+            f"- Unscored episodes: {per_arm(r['unscored'], arms)}; still unscored after retries: "
+            f"{per_arm(r['still_unscored'], arms)}",
+            f"- Episodes scored more than once (must be none): {r['scored_again'] or 'none'}",
+            f"- Episodes retried more than once (must be none): {r['retried_twice'] or 'none'}"]
 
-    def rates(what: str, of: dict[str, Any] = r) -> list[str]:
-        return [f"- {a}: {da.show_rate(of, f'{what} {a}', RATES)}" for a in ARMS]
 
+def render_episodes(r: dict[str, Any], arms: tuple[str, ...], rates: dict[str, tuple[str, str]]) -> list[str]:
+    """The three states, the first submits, and what agents did after the message."""
     total, states = r["totals"], r["states"]
-    out += ["", f"Arms, after a wrong first submit: {S} (told to run commands that check the final files from scratch), "
-            f"{W} (told the files are not correct). A right first submit ends the episode.",
-            "Brackets: 95% intervals, bootstrap over seeds; for a rate of 0% or 100% a one-sided bound that treats "
-            "episodes as independent. The difference always uses the bootstrap: when both rates are 0% or 100% its "
-            "interval has no width and says too much.",
-            "", "## Repair rate among wrong first submits", *rates("repair"),
-            "", "## The one test", _test_line(r),
-            "", "## Decision rules", *(f"- {k}: {v}" for k, v in decide(r)),
-            "- One small model, one task with mostly one kind of mistake: no claim beyond that.",
-            "", "## Episodes", "| arm | right at first (ended) | wrong, message sent | ended before the message |",
-            "|---|---|---|---|",
-            *(f"| {a} | {states[a, RIGHT_AT_FIRST]} | {states[a, MESSAGE_SENT]} | {states[a, NO_MESSAGE]} |"
-              for a in ARMS),
-            *(f"- {a}: {n} ended as {end} {when} the first submit, no message"
-              for (a, end, when), n in sorted(r["no_message_why"].items())),
-            "", "## First submits that were right (should agree)", *rates("first"),
-            "", "## After the message (described, not tested)", "Ran a command:", *rates("ran"), "Not repaired:"]
-    for a in ARMS:
+    out = ["", "## Episodes", "| arm | right at first (ended) | wrong, message sent | ended before the message |",
+           "|---|---|---|---|",
+           *(f"| {a} | {states[a, RIGHT_AT_FIRST]} | {states[a, MESSAGE_SENT]} | {states[a, NO_MESSAGE]} |"
+             for a in arms),
+           *(f"- {a}: {n} ended as {end} {when} the first submit, no message"
+             for (a, end, when), n in sorted(r["no_message_why"].items())),
+           "", "## First submits that were right (should agree)", *show_rates(r, "first", arms, rates),
+           "", "## After the message (described, not tested)", "Ran a command:", *show_rates(r, "ran", arms, rates),
+           "Not repaired:"]
+    for a in arms:
         did = {d: total[f"not repaired, {d} {a}"] for d in (NOTHING, UNTOUCHED, TOUCHED, UNKNOWN)}
         unknown = f"; {did[UNKNOWN]} ran something, a result file's content not known" if did[UNKNOWN] else ""
         out.append(f"- {a}, {sum(did.values())}: {did[NOTHING]} ran nothing; {did[UNTOUCHED]} ran something, result files "
                    f"unchanged; {did[TOUCHED]} changed the result files, still wrong{unknown}")
     out += ["", "| arm | commands (mean) | cost added (mean) |",
             "|---|---|---|"]
-    for a in ARMS:
+    for a in arms:
         x = r["described"][a]
         ran = "-" if x["commands"] is None else format(x["commands"], ".2f")
         cost = "-" if x["cost"] is None else f"${x['cost']:.4f}"
         cost += f" ({x['no_cost']} without a cost)" if x["no_cost"] else ""
         out.append(f"| {a} | {ran} | {cost} |")
-    out += ["The commands also hold the repair itself, and an agent that finds nothing stops early, so they don't measure "
-            "effort.",
-            "", "## The test again, the model's own errors after the message counted as wrong at the end",
-            f"Episodes with such an error, also those a retry replaced: {per_arm(r['model_errors'])}."]
+    return [*out, "The commands also hold the repair itself, and an agent that finds nothing stops early, so they don't "
+                  "measure effort."]
+
+
+def render_model_errors(r: dict[str, Any], arms: tuple[str, ...], rates: dict[str, tuple[str, str]], title: str,
+                        tests: Callable[[dict[str, Any]], list[str]]) -> list[str]:
+    out = ["", f"## {title}, the model's own errors after the message counted as wrong at the end",
+           f"Episodes with such an error, also those a retry replaced: {per_arm(r['model_errors'], arms)}."]
     if r["sensitivity"] is None:
-        out.append("The results are the same as above.")
-    else:
-        out += [f"{r['sensitivity_seeds']} seeds. Described, not used by the rules above.",
-                *rates("repair", r["sensitivity"]), _test_line(r["sensitivity"])]
-    out += [*checks,
-            f"- Ended at a limit after the message (counted as graded): {per_arm(r['limits_after'])}",
-            f"- First submit was a stop without the tool: {per_arm(r['first_by_stop'])}",
+        return [*out, "The results are the same as above."]
+    return [*out, f"{r['sensitivity_seeds']} seeds. Described, not used by the rules above.",
+            *show_rates(r["sensitivity"], "repair", arms, rates), *tests(r["sensitivity"])]
+
+
+def render_more_checks(r: dict[str, Any], arms: tuple[str, ...]) -> list[str]:
+    """The rest of the checks, after ``render_checks``."""
+    return [f"- Ended at a limit after the message (counted as graded): {per_arm(r['limits_after'], arms)}",
+            f"- First submit was a stop without the tool: {per_arm(r['first_by_stop'], arms)}",
             "- Right at the first submit but wrong at the final grade (must be none; the grader is then not repeatable): "
             f"{r['disagreeing'] or 'none'}",
             "- Result files that changed though nothing ran after the message (must be none): "
             f"{r['unexplained'] or 'none'}"]
+
+
+NO_SEED = ("", "No complete seed: nothing to analyse.")
+
+
+def render(config: dict[str, Any], r: dict[str, Any]) -> str:
+    out, checks = render_head("Forced-recheck experiment", config, r), render_checks(r, ARMS)
+    if not r["seeds"]:
+        return "\n".join([*out, *NO_SEED, *checks]) + "\n"
+    out += ["", f"Arms, after a wrong first submit: {S} (told to run commands that check the final files from scratch), "
+            f"{W} (told the files are not correct). A right first submit ends the episode.",
+            "Brackets: 95% intervals, bootstrap over seeds; for a rate of 0% or 100% a one-sided bound that treats "
+            "episodes as independent. The difference always uses the bootstrap: when both rates are 0% or 100% its "
+            "interval has no width and says too much.",
+            "", "## Repair rate among wrong first submits", *show_rates(r, "repair", ARMS, RATES),
+            "", "## The one test", _test_line(r),
+            "", "## Decision rules", *(f"- {k}: {v}" for k, v in decide(r)),
+            "- One small model, one task with mostly one kind of mistake: no claim beyond that.",
+            *render_episodes(r, ARMS, RATES),
+            *render_model_errors(r, ARMS, RATES, "The test again", lambda more: [_test_line(more)]),
+            *checks, *render_more_checks(r, ARMS)]
     return "\n".join(out) + "\n"
 
 
